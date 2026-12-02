@@ -146,6 +146,7 @@ export async function sendStaffConsultationMessage(
 
 export async function sendStaffConsultationConfirmation(
   record: ConsultationRecord,
+  confirmationKey: string = record.lineRetryKey,
 ): Promise<void> {
   await sendStaffChannelMessage(
     ["【公式LINEへ送信する回答全文】", record.replyText ?? ""].join("\n"),
@@ -158,17 +159,35 @@ export async function sendStaffConsultationConfirmation(
       {
         type: "message",
         label: "公式LINEへ送信",
-        postback: `consultationId=${encodeURIComponent(record.id)}&action=send`,
+        postback: `consultationId=${encodeURIComponent(record.id)}&action=send&replyKey=${encodeURIComponent(confirmationKey)}`,
       },
       {
         type: "message",
         label: "書き直す",
-        postback: `consultationId=${encodeURIComponent(record.id)}&action=edit`,
+        postback: `consultationId=${encodeURIComponent(record.id)}&action=edit&replyKey=${encodeURIComponent(confirmationKey)}`,
       },
       {
         type: "message",
         label: "中止",
-        postback: `consultationId=${encodeURIComponent(record.id)}&action=cancel`,
+        postback: `consultationId=${encodeURIComponent(record.id)}&action=cancel&replyKey=${encodeURIComponent(confirmationKey)}`,
+      },
+    ],
+  });
+}
+
+export async function sendStaffConsultationSent(record: ConsultationRecord): Promise<void> {
+  await sendStaffContent({
+    type: "button_template",
+    contentText: [
+      "公式LINEへ回答を送信しました。",
+      `受付ID: ${record.id}`,
+      "続きや補足を送る場合は「追加回答」を押してください。",
+    ].join("\n"),
+    actions: [
+      {
+        type: "message",
+        label: "追加回答",
+        postback: `consultationId=${encodeURIComponent(record.id)}&action=reply`,
       },
     ],
   });

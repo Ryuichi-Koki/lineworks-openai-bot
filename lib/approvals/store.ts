@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { ReplyDraft } from "@/lib/openai/generateReplyDraft";
 
 export type ApprovalStatus =
@@ -48,6 +48,14 @@ export type ConsultationRecord = {
   reviewerUserId?: string;
   createdAt: string;
   updatedAt: string;
+  replyBeforeDraft?: {
+    status: "waiting_reply" | "sent";
+    lineRetryKey: string;
+    replyText?: string;
+    reviewerUserId?: string;
+    replyProtocol?: "versioned";
+  };
+  replyProtocol?: "versioned";
 };
 
 export type ConsultationReplySession = {
@@ -56,6 +64,8 @@ export type ConsultationReplySession = {
   channelId: string;
   stage: "drafting" | "confirming";
   createdAt: string;
+  replyKey?: string;
+  confirmationKey?: string;
 };
 
 export type ConversationMessage = {
@@ -577,11 +587,16 @@ export async function transitionConsultation(
   nextStatus: ConsultationStatus,
   reviewerUserId: string,
   replyText?: string,
+  expectedLineRetryKey?: string,
 ): Promise<ConsultationRecord | null> {
   const updatedAt = new Date().toISOString();
   if (!getRedisConfig()) {
     const current = consultationMemoryStore.get(id);
     if (!current || current.status !== expectedStatus) return null;
+    if (
+      expectedLineRetryKey !== undefined &&
+      (current.lineRetryKey !== expectedLineRetryKey || current.reviewerUserId !== reviewerUserId)
+    ) return null;
     const updated: ConsultationRecord = {
       ...current,
       status: nextStatus,
@@ -597,6 +612,7 @@ export async function transitionConsultation(
     "if not raw then return nil end",
     "local item = cjson.decode(raw)",
     "if item.status ~= ARGV[1] then return nil end",
+    "if ARGV[6] ~= '' and (item.lineRetryKey ~= ARGV[6] or item.reviewerUserId ~= ARGV[3]) then return nil end",
     "item.status = ARGV[2]",
     "item.reviewerUserId = ARGV[3]",
     "item.updatedAt = ARGV[4]",
@@ -615,6 +631,174 @@ export async function transitionConsultation(
     reviewerUserId,
     updatedAt,
     replyText ?? "",
+    expectedLineRetryKey ?? "",
+  ]);
+  return value ? (JSON.parse(value) as ConsultationRecord) : null;
+}
+
+export async function beginConsultationReply(
+  id: string,
+  expectedStatus: "waiting_reply" | "sent",
+  reviewerUserId: string,
+): Promise<ConsultationRecord | null> {
+  const lineRetryKey = randomUUID();
+  const updatedAt = new Date().toISOString();
+  if (!getRedisConfig()) {
+    const current = consultationMemoryStore.get(id);
+    if (!current || current.status !== expectedStatus) return null;
+    const updated: ConsultationRecord = {
+      ...current,
+      replyBeforeDraft: {
+        status: expectedStatus,
+        lineRetryKey: current.lineRetryKey,
+        replyText: current.replyText,
+        reviewerUserId: current.reviewerUserId,
+        replyProtocol: current.replyProtocol,
+      },
+      status: "drafting",
+      replyProtocol: "versioned",
+      lineRetryKey,
+      reviewerUserId,
+      updatedAt,
+    };
+    delete updated.replyText;
+    consultationMemoryStore.set(id, updated);
+    return updated;
+  }
+  const script = [
+    "local raw = redis.call('GET', KEYS[1])",
+    "if not raw then return nil end",
+    "local item = cjson.decode(raw)",
+    "if item.status ~= ARGV[1] then return nil end",
+    "item.replyBeforeDraft = {status=item.status, lineRetryKey=item.lineRetryKey, replyText=item.replyText, reviewerUserId=item.reviewerUserId, replyProtocol=item.replyProtocol}",
+    "item.status = 'drafting'",
+    "item.replyProtocol = 'versioned'",
+    "item.replyText = nil",
+    "item.lineRetryKey = ARGV[2]",
+    "item.reviewerUserId = ARGV[3]",
+    "item.updatedAt = ARGV[4]",
+    "local encoded = cjson.encode(item)",
+    "redis.call('SET', KEYS[1], encoded, 'KEEPTTL')",
+    "return encoded",
+  ].join("\n");
+  const value = await redisCommand<string | null>([
+    "EVAL", script, "1", `${CONSULTATION_KEY_PREFIX}${id}`,
+    expectedStatus, lineRetryKey, reviewerUserId, updatedAt,
+  ]);
+  return value ? (JSON.parse(value) as ConsultationRecord) : null;
+}
+
+export async function cancelConsultationReply(
+  id: string,
+  reviewerUserId: string,
+  lineRetryKey: string,
+): Promise<ConsultationRecord | null> {
+  const updatedAt = new Date().toISOString();
+  if (!getRedisConfig()) {
+    const current = consultationMemoryStore.get(id);
+    if (
+      !current || !["drafting", "awaiting_send"].includes(current.status) ||
+      current.lineRetryKey !== lineRetryKey || current.reviewerUserId !== reviewerUserId
+    ) return null;
+    const previous = current.replyBeforeDraft;
+    const updated: ConsultationRecord = {
+      ...current,
+      status: previous?.status ?? "waiting_reply",
+      lineRetryKey: previous?.lineRetryKey ?? current.lineRetryKey,
+      updatedAt,
+    };
+    if (previous?.replyText !== undefined) updated.replyText = previous.replyText;
+    else delete updated.replyText;
+    if (previous?.reviewerUserId !== undefined) updated.reviewerUserId = previous.reviewerUserId;
+    else delete updated.reviewerUserId;
+    if (previous?.replyProtocol !== undefined) updated.replyProtocol = previous.replyProtocol;
+    else delete updated.replyProtocol;
+    delete updated.replyBeforeDraft;
+    consultationMemoryStore.set(id, updated);
+    return updated;
+  }
+  const script = [
+    "local raw = redis.call('GET', KEYS[1])",
+    "if not raw then return nil end",
+    "local item = cjson.decode(raw)",
+    "if (item.status ~= 'drafting' and item.status ~= 'awaiting_send') or item.lineRetryKey ~= ARGV[1] or item.reviewerUserId ~= ARGV[2] then return nil end",
+    "local previous = item.replyBeforeDraft",
+    "item.status = previous and previous.status or 'waiting_reply'",
+    "if previous then item.lineRetryKey = previous.lineRetryKey end",
+    "item.replyText = previous and previous.replyText or nil",
+    "item.reviewerUserId = previous and previous.reviewerUserId or nil",
+    "item.replyProtocol = previous and previous.replyProtocol or nil",
+    "item.replyBeforeDraft = nil",
+    "item.updatedAt = ARGV[3]",
+    "local encoded = cjson.encode(item)",
+    "redis.call('SET', KEYS[1], encoded, 'KEEPTTL')",
+    "return encoded",
+  ].join("\n");
+  const value = await redisCommand<string | null>([
+    "EVAL", script, "1", `${CONSULTATION_KEY_PREFIX}${id}`,
+    lineRetryKey, reviewerUserId, updatedAt,
+  ]);
+  return value ? (JSON.parse(value) as ConsultationRecord) : null;
+}
+
+/** Save the send outcome, conversation and audit together, once per reply key. */
+export async function completeConsultationReply(
+  id: string,
+  reviewerUserId: string,
+  lineRetryKey: string,
+  sentReply: string,
+): Promise<ConsultationRecord | null> {
+  const current = await getConsultation(id);
+  if (
+    !current || current.lineRetryKey !== lineRetryKey || current.reviewerUserId !== reviewerUserId ||
+    !["sending", "sent"].includes(current.status)
+  ) return null;
+  if (current.status === "sent") return current;
+  const now = new Date().toISOString();
+  const audit: AuditRecord = {
+    approvalId: id,
+    eventType: "reply_sent",
+    recordedAt: now,
+    answer: sentReply,
+    reviewerUserIdHash: reviewerHash(reviewerUserId),
+  };
+  const message: ConversationMessage = { role: "assistant", text: sentReply, createdAt: now };
+  if (!getRedisConfig()) {
+    const latest = consultationMemoryStore.get(id);
+    if (!latest || latest.status !== "sending" || latest.lineRetryKey !== lineRetryKey) return null;
+    const updated: ConsultationRecord = { ...latest, status: "sent", updatedAt: now, replyProtocol: "versioned" };
+    delete updated.replyBeforeDraft;
+    consultationMemoryStore.set(id, updated);
+    await appendConversationMessage(updated.lineUserId, message);
+    await appendAuditRecord({ ...audit, reviewerUserId });
+    return updated;
+  }
+  const script = [
+    "local raw = redis.call('GET', KEYS[1])",
+    "if not raw then return nil end",
+    "local item = cjson.decode(raw)",
+    "if item.lineRetryKey ~= ARGV[1] or item.reviewerUserId ~= ARGV[2] then return nil end",
+    "if item.status == 'sent' then return raw end",
+    "if item.status ~= 'sending' then return nil end",
+    "redis.call('RPUSH', KEYS[2], ARGV[4])",
+    "redis.call('LTRIM', KEYS[2], -tonumber(ARGV[6]), -1)",
+    "redis.call('EXPIRE', KEYS[2], tonumber(ARGV[7]))",
+    "redis.call('RPUSH', KEYS[3], ARGV[5])",
+    "redis.call('LTRIM', KEYS[3], -100, -1)",
+    "redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))",
+    "item.status = 'sent'",
+    "item.replyProtocol = 'versioned'",
+    "item.replyBeforeDraft = nil",
+    "item.updatedAt = ARGV[3]",
+    "local encoded = cjson.encode(item)",
+    "redis.call('SET', KEYS[1], encoded, 'KEEPTTL')",
+    "return encoded",
+  ].join("\n");
+  const value = await redisCommand<string | null>([
+    "EVAL", script, "3", `${CONSULTATION_KEY_PREFIX}${id}`,
+    conversationKey(current.lineUserId), `${AUDIT_KEY_PREFIX}${id}`,
+    lineRetryKey, reviewerUserId, now, JSON.stringify(message), JSON.stringify(audit),
+    String(conversationMaxMessages()), String(conversationTtlSeconds()), String(AUDIT_TTL_SECONDS),
   ]);
   return value ? (JSON.parse(value) as ConsultationRecord) : null;
 }
@@ -670,11 +854,13 @@ export async function deleteConsultationReplySession(
   channelId: string,
   reviewerUserId: string,
   consultationId: string,
+  expectedReplyKey?: string,
 ): Promise<boolean> {
   const key = consultationSessionKey(channelId, reviewerUserId);
   if (!getRedisConfig()) {
     const current = consultationSessionMemoryStore.get(key);
     if (!current || current.consultationId !== consultationId) return false;
+    if (expectedReplyKey !== undefined && current.replyKey !== expectedReplyKey) return false;
     return consultationSessionMemoryStore.delete(key);
   }
   const script = [
@@ -682,6 +868,7 @@ export async function deleteConsultationReplySession(
     "if not raw then return 0 end",
     "local item = cjson.decode(raw)",
     "if item.consultationId ~= ARGV[1] then return 0 end",
+    "if ARGV[2] ~= '' and item.replyKey ~= ARGV[2] then return 0 end",
     "return redis.call('DEL', KEYS[1])",
   ].join("\n");
   return (
@@ -691,6 +878,7 @@ export async function deleteConsultationReplySession(
       "1",
       key,
       consultationId,
+      expectedReplyKey ?? "",
     ])) === 1
   );
 }
