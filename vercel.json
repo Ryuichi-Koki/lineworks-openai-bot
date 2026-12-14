@@ -6,6 +6,10 @@
     {
       "path": "/api/internal/tax-review-deliveries",
       "schedule": "*/5 * * * *"
+    },
+    {
+      "path": "/api/internal/line-drafts",
+      "schedule": "* * * * *"
     }
   ]
 }

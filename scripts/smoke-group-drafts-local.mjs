@@ -1,0 +1,52 @@
+import assert from 'node:assert/strict';
+import { createHmac, randomBytes } from 'node:crypto';
+import { spawn } from 'node:child_process';
+import { once } from 'node:events';
+import { setTimeout as pause } from 'node:timers/promises';
+
+// Starts only a local build, with no production credentials and no external calls.
+const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(OPENAI|LINE|UPSTASH|DATABASE|STRIPE|ADMIN|VERCEL|CRON|MEMBERSHIP|ONE_TIME|TAX_)/.test(name)));
+const secret = randomBytes(32).toString('hex');
+const cron = randomBytes(32).toString('hex');
+const signed = raw => createHmac('sha256',secret).update(raw).digest('base64');
+let checks = 0;
+async function withServer(port, enabled, run) {
+  const child = spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{
+    windowsHide:true, stdio:['ignore','ignore','ignore'], env:{...clean,NODE_ENV:'production',NEXT_TELEMETRY_DISABLED:'1',LINE_DRAFT_RECEIVER_ENABLED:String(enabled),LINE_DRAFT_SCOPE:'internal-synthetic-test',LINE_DRAFT_CHANNEL_SECRET:secret,LINE_DRAFT_AI_MODE:'mock',LINE_DRAFT_NOTIFY_MODE:'preview',CRON_SECRET:cron},
+  });
+  const base=`http://127.0.0.1:${port}`;
+  try {
+    let ready=false;
+    for(let i=0;i<200;i++) {
+      if(child.exitCode!==null) throw new Error('Local test server exited');
+      try { const r=await fetch(base+'/api/line/drafts/callback'); if(r.status===405){ready=true;break;} } catch {}
+      await pause(100);
+    }
+    assert.ok(ready,'Local server ready');
+    await run(base);
+  } finally {
+    if(child.exitCode===null) { const exited=once(child,'exit'); child.kill(); await exited; }
+  }
+}
+async function status(url,options,expected) {
+  const response=await fetch(url,options); await response.text(); assert.equal(response.status,expected); checks++;
+}
+await withServer(18765,false,async base=>{
+  await status(base+'/api/line/drafts/callback',{method:'POST',body:'{"events":[]}'},503);
+  await status(base+'/api/internal/line-drafts',{},401);
+  await status(base+'/api/internal/line-drafts',{headers:{Authorization:`Bearer ${cron}`}},200);
+});
+await withServer(18766,true,async base=>{
+  const path=base+'/api/line/drafts/callback';
+  const raw='{"events":[]}';
+  await status(path,{method:'POST',body:raw,headers:{'x-line-signature':signed(raw)}},200);
+  await status(path,{method:'POST',body:raw,headers:{'x-line-signature':'invalid'}},401);
+  const invalid='{';
+  await status(path,{method:'POST',body:invalid,headers:{'x-line-signature':signed(invalid)}},400);
+  const big=' '.repeat(65537);
+  await status(path,{method:'POST',body:big,headers:{'x-line-signature':signed(big)}},413);
+  await status(base+'/api/internal/line-drafts',{},401);
+  // No Redis configuration: no accidental fallback to in-memory production processing.
+  await status(base+'/api/internal/line-drafts',{headers:{Authorization:`Bearer ${cron}`}},503);
+});
+console.log(`Local HTTP smoke: ${checks} checks passed. No live credentials or external service requests.`);

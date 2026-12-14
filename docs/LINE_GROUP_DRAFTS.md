@@ -1,0 +1,99 @@
+# ApexBrain顧問先連携：所内グループの返信案専用受信
+
+対象アカウント：`@778uumxe`、チャネルID `2013168950`、法人プロバイダー `2005948902`。
+
+既存のスグ税（`@694ljrbp`）の `POST /api/line/callback` は変更しません。既存の環境変数、会員・課金台帳、承認フロー、LINE向け送信処理にも変更を加えません。
+
+新規受信口は **`POST /api/line/drafts/callback`**。所内テスト専用で初期無効です。**この変更は本番反映前の準備です。URLはまだLINEに登録しません。**
+
+## 既存基盤を使う理由
+
+現在のVercel Proプロジェクト `lineworks-openai-bot-mfrs`（`bot.abtax.jp`）、Upstash Redis、既存のLINE WORKS Bot認証を再利用できます。追加のn8n契約は不要です。OpenAIキーも再利用可能ですが、初期状態では模擬AIとし、実APIを呼びません。既存のPro契約・APIに利用料金があることと、LINE公式アカウントが月額0円であることは別です。
+
+新しい処理には顧客向けのLINE Reply/Push API、チャネルアクセストークン、既存の承認レコード作成を組み込んでいません。所内通知も送信ボタンのないプレーンテキストです。`LINE_HYBRID_AUTO_REPLY_ENABLED` を新規側で切り替える方式にはしません。
+
+## 実装
+
+- 生のリクエストバイト列で新規チャネルのHMAC署名を検証してからJSONを解析。最大64KiB・100イベント。
+- 空eventsには200。未登録グループ、個人宛て、登録されていない送信者、職員の発言、お礼だけの投稿は返信案の対象外。
+- 許可グループと顧客役・職員役を、**最長23時間で物理的に期限切れするRedis登録**で指定。環境変数にgroupId・userIdの恒久台帳を作らない。
+- グループごとに別のRedisキー。本文と案は固定20分のテストセッションで物理的に期限切れ。終了90秒前から新規受付は503にして、LINEの再送で次のセッションへ移れるようにする。
+- イベントIDのハッシュは23時間保持し、本文の期限切れ後の再送も重複排除。状態保存と重複記録はLuaで原子的に行う。
+- 約2.5秒連投をまとめ、受付保存後に速やかにHTTP応答。Next.js `after()` で処理を開始し、永続状態と1分間隔の専用Cronで停止・障害後の処理を再開。
+- AI処理中の取消・職員回答・追加投稿による古い案を抑止。同時ワーカーの完了も重複掲載しない。
+- 取消時は保持中の該当本文と関係する案を消去。所内通知済みの場合は案IDを指定した使用停止通知を作成。
+- AI失敗は最大3回、以降は認証済み内部APIのPOSTで手動再試行。所内通知の成否が不明な場合は`uncertain`を残し、同じ案を自動再送しない。
+- 画像・PDF等のファイル取得・解析なし。確認が必要な旨だけ担当者へ表示。
+- ログに原文、実ID、署名、シークレット、外部APIの応答本文を出さない。
+
+## 設定値
+
+値はVercelの秘密情報管理に設定します。秘密値をソース、レポート、チャットに貼り付けません。
+
+```text
+LINE_DRAFT_RECEIVER_ENABLED=false
+LINE_DRAFT_SCOPE=internal-synthetic-test
+LINE_DRAFT_CHANNEL_SECRET=<新規チャネル専用のシークレット>
+LINE_DRAFT_AI_MODE=mock
+LINE_DRAFT_EXTERNAL_AI_APPROVED=false
+LINE_DRAFT_NOTIFY_MODE=preview
+LINE_DRAFT_LINEWORKS_CHANNEL_ID=<担当者だけの所内テストルーム>
+```
+
+既存の `UPSTASH_REDIS_REST_URL` / `UPSTASH_REDIS_REST_TOKEN` / `CRON_SECRET` を利用します。所内への実通知を承認して試す場合だけ `LINE_DRAFT_NOTIFY_MODE=lineworks` にします。既存の `LINEWORKS_STAFF_CHANNEL_ID` へのフォールバックはありません。専用テストルームのIDがない場合は送信しません。
+
+OpenAIを実行するのは、架空データのAPI利用と従量料金を別途確認した後です。その場合だけ `LINE_DRAFT_AI_MODE=openai` と `LINE_DRAFT_EXTERNAL_AI_APPROVED=true` を設定。モデルは `LINE_DRAFT_OPENAI_MODEL`、次いで既存の `OPENAI_MODEL`、未設定時は `gpt-4.1-mini`。`store:false`、構造化出力、25秒のタイムアウト。出力スキーマと原文にない期限の挿入を検査します。
+
+## 所内グループと役割の一時登録
+
+受信有効化後、内部API `PUT /api/internal/line-drafts` に `Authorization: Bearer <既存CRON_SECRET>` で、次の形の配列を登録します。認証情報はHTTPヘッダーでのみ扱い、URLには入れません。
+
+```json
+[
+  {
+    "groupId": "FAKE_GROUP_A",
+    "label": "テストA社（架空）",
+    "customers": ["FAKE_CUSTOMER_A"],
+    "staff": ["FAKE_STAFF_A"],
+    "registeredAt": 0,
+    "expiresAt": 1
+  }
+]
+```
+
+例は架空です。実際の所内テストでは、目的を説明したテストグループのIDと参加者の役割を、確認して登録する必要があります。`registeredAt` は登録時刻のUnixミリ秒、`expiresAt` はそれから23時間以内。登録全体が最も早い期限で物理的に失効します。配列 `[]` で登録を解除できます。現段階では実IDは未取得・未登録です。
+
+`GET /api/internal/line-drafts` は認証後に再処理と件数・失敗状態だけを返します。本文やIDを返しません。POSTはAI失敗分の再試行です。PUTのリクエスト本文はログに記録しない運用が必要です。
+
+## 反映と試験の順序
+
+1. ローカルの型検査・lint・新旧の試験・ビルドを完了して差分を確認。
+2. 既存の本番系に影響するため、変更内容を示し承認後にGitへの反映とデプロイを行う。最初は受信無効、模擬AI、通知プレビューのみ。
+3. Vercelに新規シークレットを登録。既存アカウントの秘密値や設定は上書きしない。
+4. 必要な所内グループの作成、友だち追加、招待、顧客役・職員役のID確認と一時登録。
+5. 新規LINEチャネルのWebhook URLに `https://bot.abtax.jp/api/line/drafts/callback` を指定して検証。成功後にWebhook利用をオン。
+6. 同一イベントの再送、職員回答、お礼、未許可、不正署名、別グループ分離、取消、AI/通知障害を所内で試験。
+7. 通常LINEとLINE WORKS混在を別々に試験し、参加・受信・両側識別を実測。混在を通常LINEと同じように扱えるとは仮定しない。
+8. 3回、投稿・受信・所内通知のJST時刻と秒数を記録。顧客側の自動発言0を実際に確認する。
+
+停止：新規アカウントのWebhookをオフ、または `LINE_DRAFT_RECEIVER_ENABLED=false`。再開は新しい期限付き登録を行い、検証成功後にオン。既存スグ税の設定はそのままです。
+
+## 現段階の制約
+
+- 実顧客・本番の顧問先グループは対象外。架空相談による所内検証専用。
+- RedisのLuaは現段階ではテスト用Redis互換モックで検証。実Upstashでの競合・障害・TTL検証は、設定を確認して所内試験する必要がある。
+- LINEの編集イベントは処理対象外。取消は保持中のテストセッション内を対象とし、本文期限切れ後の既送信通知の自動失効は未実装。
+- 通知の配送成否が不明な場合は手動確認。取消通知と元通知が通信上前後した場合も、案IDに対する使用停止が優先する運用にする。
+- 1分Cronは既存のVercel Proで実行する構成。新しい有料契約は作らないが、既存Vercel・Redis・OpenAI等の従量使用が完全無料とは保証しない。
+- 連続運用、長期履歴、実行ログやバックアップを含む保持条件は未確定。正式な周知とポリシー確認が終わるまで実顧客運用へ移行しない。
+
+## 検証コマンド
+
+```text
+pnpm test:all
+pnpm typecheck
+pnpm lint
+pnpm build
+```
+
+[Next.js after](https://nextjs.org/docs/app/api-reference/functions/after) は応答後実行の仕組みで、単体では永続キューではありません。RedisとCronで再開できる状態を保持しています。[OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) の形式に従い、完了状態とアプリ側の業務条件も検証します。
