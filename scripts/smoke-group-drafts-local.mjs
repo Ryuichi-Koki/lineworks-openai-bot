@@ -10,9 +10,9 @@ const secret = randomBytes(32).toString('hex');
 const cron = randomBytes(32).toString('hex');
 const signed = raw => createHmac('sha256',secret).update(raw).digest('base64');
 let checks = 0;
-async function withServer(port, enabled, run) {
+async function withServer(port, enabled, run, environment = 'production') {
   const child = spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{
-    windowsHide:true, stdio:['ignore','ignore','ignore'], env:{...clean,NODE_ENV:'production',NEXT_TELEMETRY_DISABLED:'1',LINE_DRAFT_RECEIVER_ENABLED:String(enabled),LINE_DRAFT_SCOPE:'internal-synthetic-test',LINE_DRAFT_CHANNEL_SECRET:secret,LINE_DRAFT_AI_MODE:'mock',LINE_DRAFT_NOTIFY_MODE:'preview',CRON_SECRET:cron},
+    windowsHide:true, stdio:['ignore','ignore','ignore'], env:{...clean,NODE_ENV:'production',VERCEL_ENV:environment,NEXT_TELEMETRY_DISABLED:'1',LINE_DRAFT_RECEIVER_ENABLED:String(enabled),LINE_DRAFT_SCOPE:'internal-synthetic-test',LINE_DRAFT_CHANNEL_SECRET:secret,LINE_DRAFT_AI_MODE:'mock',LINE_DRAFT_NOTIFY_MODE:'preview',CRON_SECRET:cron},
   });
   const base=`http://127.0.0.1:${port}`;
   try {
@@ -35,6 +35,8 @@ await withServer(18765,false,async base=>{
   await status(base+'/api/line/drafts/callback',{method:'POST',body:'{"events":[]}'},503);
   await status(base+'/api/internal/line-drafts',{},401);
   await status(base+'/api/internal/line-drafts',{headers:{Authorization:`Bearer ${cron}`}},200);
+  await status(base+'/preview/line-drafts',{},404);
+  await status(base+'/api/internal/line-drafts/demo',{},404);
 });
 await withServer(18766,true,async base=>{
   const path=base+'/api/line/drafts/callback';
@@ -49,4 +51,10 @@ await withServer(18766,true,async base=>{
   // No Redis configuration: no accidental fallback to in-memory production processing.
   await status(base+'/api/internal/line-drafts',{headers:{Authorization:`Bearer ${cron}`}},503);
 });
+await withServer(18767,false,async base=>{
+  await status(base+'/preview/line-drafts',{},200);
+  const response=await fetch(base+'/api/internal/line-drafts/demo');
+  assert.equal(response.status,200);const report=await response.json();assert.ok(report.checks.every(c=>c.passed));assert.equal(report.previews.length,3);assert.equal(report.externalCalls,0);checks++;
+  await status(base+'/api/line/drafts/callback',{method:'POST',body:'{"events":[]}'},503);
+},'preview');
 console.log(`Local HTTP smoke: ${checks} checks passed. No live credentials or external service requests.`);

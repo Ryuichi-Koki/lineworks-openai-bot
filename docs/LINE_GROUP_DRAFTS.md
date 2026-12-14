@@ -89,11 +89,16 @@ OpenAIを実行するのは、架空データのAPI利用と従量料金を別�
 
 ## 検証コマンド
 
+Vercelプレビューの `/preview/line-drafts` に、ブラウザで試せる所内試験画面を追加しています。「架空データで所内試験を実行」で、固定の架空相談だけを使った試験と3回の案作成を確認できます。署名・再送・取消等の処理は同じコードを通し、保存は使い捨てのテスト用メモリです。実Redis・実LINE・実AI・実通知は使いません。
+
+画面から、実際のHTTP受信口が503で停止中であることと、内部APIが401で認証を要求することも確認します。試験画面と専用の結果APIは、`VERCEL_ENV=preview` 以外では404です。画面の秒数はクラウド内の架空イベントの処理時間であり、実LINE等の実測ではありません。
+
 ```text
 pnpm test:all
 pnpm typecheck
 pnpm lint
 pnpm build
+node scripts/smoke-group-drafts-local.mjs
 ```
 
 [Next.js after](https://nextjs.org/docs/app/api-reference/functions/after) は応答後実行の仕組みで、単体では永続キューではありません。RedisとCronで再開できる状態を保持しています。[OpenAI Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs) の形式に従い、完了状態とアプリ側の業務条件も検証します。
