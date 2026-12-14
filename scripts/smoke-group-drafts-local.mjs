@@ -3,6 +3,7 @@ import { createHmac, randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { once } from 'node:events';
 import { setTimeout as pause } from 'node:timers/promises';
+import { diagnoseDraftWebhook } from '../lib/lineDrafts/diagnostics.ts';
 
 // Starts only a local build, with no production credentials and no external calls.
 const clean = Object.fromEntries(Object.entries(process.env).filter(([name]) => !/^(OPENAI|LINE|UPSTASH|DATABASE|STRIPE|ADMIN|VERCEL|CRON|MEMBERSHIP|ONE_TIME|TAX_)/.test(name)));
@@ -42,9 +43,8 @@ await withServer(18765,false,async base=>{
 });
 await withServer(18766,true,async base=>{
   const path=base+'/api/line/drafts/callback';
-  const raw='{"events":[]}';
-  await status(path,{method:'POST',body:raw,headers:{'x-line-signature':signed(raw)}},200);
-  await status(path,{method:'POST',body:raw,headers:{'x-line-signature':'invalid'}},401);
+  const diagnostic = await diagnoseDraftWebhook({url:path,secret});
+  assert.deepEqual(diagnostic,{category:'ok',phase:'invalid-signature',signedStatus:200,invalidSignatureStatus:401}); checks+=2;
   const invalid='{';
   await status(path,{method:'POST',body:invalid,headers:{'x-line-signature':signed(invalid)}},400);
   const big=' '.repeat(65537);
@@ -60,6 +60,8 @@ await withServer(18767,false,async base=>{
   await status(base+'/api/line/drafts/callback',{method:'POST',body:'{"events":[]}'},503);
 },'preview');
 await withServer(18768,true,async base=>{
+  const diagnostic = await diagnoseDraftWebhook({url:base+'/api/line/drafts/callback',secret});
+  assert.deepEqual(diagnostic,{category:'ok',phase:'invalid-signature',signedStatus:200,invalidSignatureStatus:401}); checks+=2;
   await status(base+'/preview/line-drafts/live',{},200);
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',body:'{"action":"status"}'},401);
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"invalid"}'},400);
