@@ -3,13 +3,15 @@ import { redactSensitiveText } from "../security/redaction.ts";
 
 export const RETENTION_MS = 20 * 60 * 1000;
 export const DEBOUNCE_MS = 2500;
-export type Binding = { groupId: string; label: string; customers: string[]; staff: string[]; registeredAt: number; expiresAt: number };
+export type Binding = { groupId: string; sourceType?: "group" | "room"; label: string; customers: string[]; staff: string[]; registeredAt: number; expiresAt: number };
 export type Draft = { needsReply: boolean; summary: string; reply: string; checks: string[]; deadlineQuote: string | null; mode: "mock" | "openai" };
 export type Message = { id: string; role: "customer" | "staff"; text: string; media: boolean; timestamp: number; receivedAt: number };
 export type Preview = { id: string; refs: string[]; draft: Draft | null; createdAt: number; expiresAt: number; postedAt: number; receivedAt: number; status: "preview" | "attempting" | "notified" | "uncertain" | "revoked"; deliveryAttempted: boolean };
 export type State = { expiresAt: number; version: number; messages: Message[]; seen: Record<string, number>; cancelled: Record<string, number>; pending: string[]; dueAt: number | null; staffAt: number; attempts: number; failure: string | null; previews: Preview[]; revocations: string[] };
-export type Event = { type?: unknown; webhookEventId?: unknown; timestamp?: unknown; source?: { type?: unknown; groupId?: unknown; userId?: unknown }; message?: { id?: unknown; type?: unknown; text?: unknown }; unsend?: { messageId?: unknown } };
+export type Event = { type?: unknown; webhookEventId?: unknown; timestamp?: unknown; source?: { type?: unknown; groupId?: unknown; roomId?: unknown; userId?: unknown }; message?: { id?: unknown; type?: unknown; text?: unknown }; unsend?: { messageId?: unknown } };
 export const groupKey = (groupId: string) => createHash("sha256").update(groupId).digest("hex");
+export const bindingKey = (b: Binding) => groupKey(b.sourceType === "room" ? `room:${b.groupId}` : b.groupId);
+export const matchesBinding = (e: Event, b: Binding) => e?.source?.type === (b.sourceType ?? "group") && (b.sourceType === "room" ? e.source.roomId : e.source.groupId) === b.groupId;
 export const freshState = (now = Date.now()): State => ({ expiresAt: now + RETENTION_MS, version: 0, messages: [], seen: {}, cancelled: {}, pending: [], dueAt: null, staffAt: 0, attempts: 0, failure: null, previews: [], revocations: [] });
 
 export function readBindings(json: string | undefined, now = Date.now()): Binding[] {
@@ -19,14 +21,14 @@ export function readBindings(json: string | undefined, now = Date.now()): Bindin
   const active: Binding[] = [];
   for (const entry of entries) {
     const b = entry as Binding;
-    if (!b || typeof b.groupId !== "string" || !b.groupId || typeof b.label !== "string" || b.label.length > 50 ||
+    if (!b || typeof b.groupId !== "string" || !b.groupId || b.groupId.length > 200 || (b.sourceType !== undefined && b.sourceType !== "group" && b.sourceType !== "room") || typeof b.label !== "string" || b.label.length > 50 ||
       !Array.isArray(b.customers) || !Array.isArray(b.staff) || !b.customers.length || !b.staff.length ||
       b.customers.length + b.staff.length > 30 || ![...b.customers, ...b.staff].every(x => typeof x === "string" && x.length > 0 && x.length < 200) ||
       b.customers.some(x => b.staff.includes(x)) || !Number.isFinite(b.registeredAt) || !Number.isFinite(b.expiresAt) ||
       b.expiresAt <= b.registeredAt || b.expiresAt - b.registeredAt > 23 * 60 * 60 * 1000 || b.registeredAt > now + 60000) throw new Error("Invalid test bindings");
     if (b.expiresAt > now) active.push(b);
   }
-  if (new Set(active.map(b => b.groupId)).size !== active.length) throw new Error("Duplicate test group");
+  if (new Set(active.map(bindingKey)).size !== active.length) throw new Error("Duplicate test group");
   return active;
 }
 
@@ -55,7 +57,7 @@ export function ingest(state: State, events: Event[], binding: Binding, now: num
   // its end reject fresh work with 503, so LINE can retry into the next window.
   if (state.expiresAt - now < 90000) throw new Error("Test context window ending");
   for (const event of events) {
-    if (!event || typeof event !== "object" || event.source?.type !== "group" || event.source.groupId !== binding.groupId ||
+    if (!event || typeof event !== "object" || !matchesBinding(event, binding) ||
       typeof event.webhookEventId !== "string" || !event.webhookEventId || event.webhookEventId.length > 200 ||
       typeof event.timestamp !== "number" || !Number.isFinite(event.timestamp) || now - event.timestamp >= RETENTION_MS || event.timestamp > now + 60000) continue;
     // Hash user-controlled identifiers so __proto__ cannot modify object prototypes.
@@ -72,7 +74,7 @@ export function ingest(state: State, events: Event[], binding: Binding, now: num
       if (state.revocations.length) state.dueAt = now;
       continue;
     }
-    const uid = event.source.userId;
+    const uid = event.source?.userId;
     const role = typeof uid !== "string" ? null : binding.staff.includes(uid) ? "staff" : binding.customers.includes(uid) ? "customer" : null;
     if (!role || event.type !== "message" || typeof event.message?.id !== "string" || typeof event.message.type !== "string") continue;
     const id = event.message.id;

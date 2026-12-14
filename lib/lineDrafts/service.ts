@@ -1,6 +1,7 @@
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { getLineWorksAccessToken } from "../lineworks/auth.ts";
-import { complete, formatPreview, formatRevocation, groupKey, ingest, snapshot, type Binding, type Draft, type Event, type Message } from "./core.ts";
+import { bindingKey, complete, formatPreview, formatRevocation, groupKey, ingest, matchesBinding, mockDraft, snapshot, type Binding, type Draft, type Event, type Message } from "./core.ts";
+import { liveContext, liveTestEnabled, prepareLiveEvents } from "./liveTest.ts";
 import { generateGroupDraft } from "./generate.ts";
 import { redisDraftStore, type DraftStore } from "./store.ts";
 
@@ -18,18 +19,23 @@ export async function receiveDraftEvents(raw: string | Buffer, signature: string
   try { body = JSON.parse(bytes.toString("utf8")); } catch { return { status: 400, groups: 0 }; }
   if (!body || !Array.isArray(body.events) || body.events.length > 100) return { status: 400, groups: 0 };
   if (!body.events.length) return { status: 200, groups: 0 };
-  const repository = store ?? redisDraftStore();
-  const allowed = bindings ?? await configuredBindings(repository);
+  let repository = store ?? redisDraftStore();
+  let allowed = bindings ?? await configuredBindings(repository);
+  let events = body.events as Event[];
+  if (liveTestEnabled() && !store && !bindings) {
+    const context = await prepareLiveEvents(events,repository);
+    repository = context.store; allowed = context.bindings; events = context.events;
+  }
   const queued = new Map<Binding, Event[]>();
-  for (const event of body.events as Event[]) {
-    const binding = allowed.find(b => event?.source?.type === "group" && event.source.groupId === b.groupId && b.expiresAt > Date.now());
+  for (const event of events) {
+    const binding = allowed.find(b => matchesBinding(event,b) && b.expiresAt > Date.now());
     if (binding) queued.set(binding, [...(queued.get(binding) ?? []), event]);
   }
   if (!queued.size) return { status: 200, groups: 0 };
   for (const [binding, events] of queued) {
     const valid = events.filter(e => typeof e.webhookEventId === "string" && e.webhookEventId.length > 0 && e.webhookEventId.length <= 200);
     if (!valid.length) continue;
-    await repository.mutate(groupKey(binding.groupId), (s, unseen) => {
+    await repository.mutate(bindingKey(binding), (s, unseen) => {
       const pending = valid.filter(e => unseen.has(groupKey(e.webhookEventId as string)));
       if (pending.length) ingest(s, pending, binding, Date.now());
     }, valid.map(e => groupKey(e.webhookEventId as string)));
@@ -49,17 +55,18 @@ export async function notifyDraftStaff(text: string): Promise<void> {
 }
 
 export async function drainGroupDrafts(options: { store?: DraftStore; bindings?: Binding[]; generate?: (m: Message[]) => Promise<Draft>; notify?: (text: string) => Promise<void>; liveNotify?: boolean; retry?: boolean } = {}) {
-  const store = options.store ?? redisDraftStore();
-  const bindings = options.bindings ?? await configuredBindings(store);
-  const generate = options.generate ?? generateGroupDraft;
+  const context = liveTestEnabled() && !options.store && !options.bindings ? await liveContext() : null;
+  const store = options.store ?? context?.store ?? redisDraftStore();
+  const bindings = options.bindings ?? context?.bindings ?? await configuredBindings(store);
+  const generate = liveTestEnabled() ? async (m: Message[]) => mockDraft(m) : options.generate ?? generateGroupDraft;
   const notify = options.notify ?? notifyDraftStaff;
-  const live = options.liveNotify ?? process.env.LINE_DRAFT_NOTIFY_MODE === "lineworks";
+  const live = !liveTestEnabled() && (options.liveNotify ?? process.env.LINE_DRAFT_NOTIFY_MODE === "lineworks");
   const counts = { processed: 0, failed: 0, uncertain: 0 };
   // Bounded work; the dedicated Cron retries persisted pending groups after an interrupted invocation.
   for (const binding of bindings) {
     if (counts.processed + counts.failed >= 2) break;
     if (binding.expiresAt <= Date.now()) continue;
-    const key = groupKey(binding.groupId);
+    const key = bindingKey(binding);
     const token = await store.lock(key); if (!token) continue;
     try {
       if (options.retry) await store.mutate(key, s => { s.attempts = 0; s.failure = null; if (s.pending.length) s.dueAt = Date.now(); });

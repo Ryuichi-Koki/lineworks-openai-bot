@@ -10,9 +10,9 @@ const secret = randomBytes(32).toString('hex');
 const cron = randomBytes(32).toString('hex');
 const signed = raw => createHmac('sha256',secret).update(raw).digest('base64');
 let checks = 0;
-async function withServer(port, enabled, run, environment = 'production') {
+async function withServer(port, enabled, run, environment = 'production', liveTest = false) {
   const child = spawn(process.execPath,['node_modules/next/dist/bin/next','start','--hostname','127.0.0.1','--port',String(port)],{
-    windowsHide:true, stdio:['ignore','ignore','ignore'], env:{...clean,NODE_ENV:'production',VERCEL_ENV:environment,NEXT_TELEMETRY_DISABLED:'1',LINE_DRAFT_RECEIVER_ENABLED:String(enabled),LINE_DRAFT_SCOPE:'internal-synthetic-test',LINE_DRAFT_CHANNEL_SECRET:secret,LINE_DRAFT_AI_MODE:'mock',LINE_DRAFT_NOTIFY_MODE:'preview',CRON_SECRET:cron},
+    windowsHide:true, stdio:['ignore','ignore','ignore'], env:{...clean,NODE_ENV:'production',VERCEL_ENV:environment,NEXT_TELEMETRY_DISABLED:'1',LINE_DRAFT_RECEIVER_ENABLED:String(enabled),LINE_DRAFT_SCOPE:'internal-synthetic-test',LINE_DRAFT_CHANNEL_SECRET:secret,LINE_DRAFT_INTERNAL_TEST_ENABLED:String(liveTest),LINE_DRAFT_AI_MODE:'mock',LINE_DRAFT_NOTIFY_MODE:'preview',CRON_SECRET:cron},
   });
   const base=`http://127.0.0.1:${port}`;
   try {
@@ -37,6 +37,8 @@ await withServer(18765,false,async base=>{
   await status(base+'/api/internal/line-drafts',{headers:{Authorization:`Bearer ${cron}`}},200);
   await status(base+'/preview/line-drafts',{},404);
   await status(base+'/api/internal/line-drafts/demo',{},404);
+  await status(base+'/preview/line-drafts/live',{},404);
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',body:'{"action":"status"}'},404);
 });
 await withServer(18766,true,async base=>{
   const path=base+'/api/line/drafts/callback';
@@ -57,4 +59,12 @@ await withServer(18767,false,async base=>{
   assert.equal(response.status,200);const report=await response.json();assert.ok(report.checks.every(c=>c.passed));assert.equal(report.previews.length,3);assert.equal(report.externalCalls,0);checks++;
   await status(base+'/api/line/drafts/callback',{method:'POST',body:'{"events":[]}'},503);
 },'preview');
+await withServer(18768,true,async base=>{
+  await status(base+'/preview/line-drafts/live',{},200);
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',body:'{"action":"status"}'},401);
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"invalid"}'},400);
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:' '.repeat(101)},413);
+  // No live Redis configured: fail closed instead of persisting to process memory.
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"start"}'},409);
+},'preview',true);
 console.log(`Local HTTP smoke: ${checks} checks passed. No live credentials or external service requests.`);

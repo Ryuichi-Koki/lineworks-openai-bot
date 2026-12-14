@@ -1,7 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { configuredBindings, draftReceiverEnabled, drainGroupDrafts } from "@/lib/lineDrafts/service";
-import { groupKey, type Binding } from "@/lib/lineDrafts/core";
+import { bindingKey, type Binding } from "@/lib/lineDrafts/core";
 import { redisDraftStore } from "@/lib/lineDrafts/store";
 
 export const runtime = "nodejs";
@@ -21,7 +21,7 @@ async function handle(request: Request, retry: boolean): Promise<NextResponse> {
     const result = await drainGroupDrafts({ retry });
     const counts = [];
     for (const b of await configuredBindings()) {
-      const state = await redisDraftStore().read(groupKey(b.groupId));
+      const state = await redisDraftStore().read(bindingKey(b));
       counts.push({ pending: state.pending.length, previews: state.previews.length, attempts: state.attempts, failure: state.failure, revocationsPending: state.revocations.length });
     }
     return NextResponse.json({ enabled: true, ...result, counts }, { headers: { "Cache-Control": "no-store" } });
