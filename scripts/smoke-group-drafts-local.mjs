@@ -66,5 +66,12 @@ await withServer(18768,true,async base=>{
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:' '.repeat(101)},413);
   // No live Redis configured: fail closed instead of persisting to process memory.
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"start"}'},409);
+  for(const path of ['/admin/members','/billing/manage','/privacy','/api/line/callback','/api/lineworks/callback','/api/stripe/webhook','/api/internal/line-drafts','/api/internal/tax-review-deliveries']) {
+    await status(base+path,{method:path.startsWith('/api/')?'POST':'GET',body:path.startsWith('/api/')?'{}':undefined},404);
+  }
+  const html=await(await fetch(base+'/preview/line-drafts/live')).text();
+  const script=html.match(/src="([^\"]*\/_next\/static\/[^\"]+\.js[^\"]*)"/);
+  assert.ok(script,'live page has a static client script');
+  await status(new URL(script[1].replaceAll('&amp;','&'),base),{},200);
 },'preview',true);
 console.log(`Local HTTP smoke: ${checks} checks passed. No live credentials or external service requests.`);
