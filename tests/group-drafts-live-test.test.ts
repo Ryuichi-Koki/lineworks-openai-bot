@@ -1,7 +1,8 @@
 import assert from "node:assert/strict";
+import {createHmac} from "node:crypto";
 import test,{afterEach} from "node:test";
 import {bindingKey,groupKey,ingest,freshState,readBindings,type Event} from "../lib/lineDrafts/core.ts";
-import {enroll,enrollmentText,liveContext,liveStatus,liveTestEnabled,parseSession,prepareLiveEvents,startLiveTest,stopLiveTest,testBinding,type TestSession} from "../lib/lineDrafts/liveTest.ts";
+import {enroll,enrollmentText,liveContext,liveStatus,liveTestEnabled,parseLiveCommand,parseSession,prepareLiveEvents,startLiveTest,stopLiveTest,testBinding,type TestSession,type TestKind} from "../lib/lineDrafts/liveTest.ts";
 import {CAS_SCRIPT,GUARDED_CAS_SCRIPT,START_TEST_SCRIPT,UPDATE_TEST_SCRIPT,REGISTER_TEST_SCRIPT,STOP_TEST_SCRIPT,UNLOCK_SCRIPT,DraftStore} from "../lib/lineDrafts/store.ts";
 import {drainGroupDrafts,receiveDraftEvents} from "../lib/lineDrafts/service.ts";
 const env={...process.env};const originalFetch=globalThis.fetch;
@@ -40,3 +41,65 @@ test("stop atomically prevents stale registration and body writes",async()=>{con
 test("all live state and deduplication TTLs are bounded by the test window",async()=>{const {store,data}=memory();const s=await startLiveTest(store);await prepareLiveEvents([marker(s,"customer"),marker(s,"staff")],store);const c=await liveContext(store);await c.store.mutate(bindingKey(c.bindings[0]),state=>{state.version++;},["FAKE_EVENT_HASH"]);assert.ok([...data.values()].every(v=>v.expiresAt<=s.expiresAt+5));});
 test("live test forcibly uses mock AI and preview even if external settings are present",async()=>{process.env.VERCEL_ENV="preview";process.env.LINE_DRAFT_INTERNAL_TEST_ENABLED="true";process.env.LINE_DRAFT_AI_MODE="openai";process.env.LINE_DRAFT_EXTERNAL_AI_APPROVED="true";process.env.LINE_DRAFT_NOTIFY_MODE="lineworks";globalThis.fetch=async()=>{throw Error("Network forbidden");};const {store}=memory();const s=await startLiveTest(store);await prepareLiveEvents([marker(s,"customer"),marker(s,"staff")],store);const c=await liveContext(store);const b=c.bindings[0];await c.store.mutate(bindingKey(b),state=>{state.messages=[{id:"FAKE_QUESTION",role:"customer",text:"賞与の変更について",media:false,timestamp:Date.now(),receivedAt:Date.now()}];state.pending=["FAKE_QUESTION"];state.dueAt=Date.now()-1;state.version=1;});let sent=0;await drainGroupDrafts({store:c.store,bindings:[b],notify:async()=>{sent++;},liveNotify:true});assert.equal(sent,0);assert.equal((await c.store.read(bindingKey(b))).previews[0].draft?.mode,"mock");});
 test("invalid signatures cannot invoke enrollment or storage",async()=>{process.env.VERCEL_ENV="preview";process.env.LINE_DRAFT_INTERNAL_TEST_ENABLED="true";globalThis.fetch=async()=>{throw Error("Network forbidden");};assert.equal((await receiveDraftEvents('{"events":[]}',"invalid",undefined,undefined,"FAKE_SECRET")).status,401);});
+
+test("test commands select explicit kinds and preserve legacy mixed starts",()=>{
+  assert.deepEqual(parseLiveCommand('{"action":"start"}'),{action:"start",kind:"mixed"});
+  for(const kind of ["line-only","mixed"]) assert.deepEqual(parseLiveCommand(JSON.stringify({action:"start",kind})),{action:"start",kind});
+  for(const action of ["status","drain","stop"]) assert.deepEqual(parseLiveCommand(JSON.stringify({action})),{action});
+});
+
+test("invalid modes, arbitrary fields and malformed commands are rejected",()=>{
+  for(const raw of ['null','[]','"start"','{','{}','{"action":"invalid"}','{"action":"start","kind":null}','{"action":"start","kind":"customer-only"}','{"action":"start","groupId":"FAKE_GROUP"}','{"action":"status","kind":"line-only"}','{"action":"stop","text":"PRIVATE_BODY"}']) assert.equal(parseLiveCommand(raw),null);
+  assert.equal(parseSession(JSON.stringify({...session(),kind:"unsupported"})),null);
+  assert.equal(parseSession(JSON.stringify(session()))?.kind,undefined);
+});
+
+for(const kind of ["line-only","mixed"] as TestKind[]) test(`${kind} records its own label and receipt times without relaxing identification`,async()=>{
+  const {store}=memory();const s=await startLiveTest(store,kind);
+  await prepareLiveEvents([marker(s,"customer")],store);
+  let status=await liveStatus(store);
+  assert.equal(status.kind,kind);assert.equal(status.registration,"waiting-or-unidentifiable");
+  assert.equal(status.enrollment?.staff.postedAt,null);assert.equal(status.enrollment?.staff.receivedAt,null);
+  const staff=marker(s,"staff");staff.source!.userId="FAKE_customer";
+  await prepareLiveEvents([staff],store);
+  status=await liveStatus(store);
+  assert.equal(status.conflict,true);assert.equal(status.registration,"waiting-or-unidentifiable");
+  assert.equal(typeof status.enrollment?.customer.postedAt,"number");assert.equal(typeof status.enrollment?.staff.receivedAt,"number");
+  assert.ok(!JSON.stringify(status).includes("FAKE_customer"));
+  await stopLiveTest(store);
+  const next=await startLiveTest(store,kind);
+  await prepareLiveEvents([marker(next,"customer"),marker(next,"staff")],store);
+  const b=(await liveContext(store)).bindings[0];
+  assert.equal(b.label,kind==="line-only"?"所内通常LINEテスト":"所内混在テスト");
+  assert.equal((await liveStatus(store)).registration,"ready");
+});
+
+test("ordinary LINE control creates three signed synthetic previews, deduplicates, revokes on staff reply and stops",async()=>{
+  process.env.VERCEL_ENV="preview";process.env.LINE_DRAFT_INTERNAL_TEST_ENABLED="true";
+  globalThis.fetch=async()=>{throw Error("External network forbidden");};
+  const actualNow=Date.now;let clock=actualNow();Date.now=()=>clock;
+  try {
+    const {store}=memory();const s=await startLiveTest(store,"line-only");
+    await prepareLiveEvents([marker(s,"customer"),marker(s,"staff")],store);
+    const context=await liveContext(store);const b=context.bindings[0];let notifications=0;
+    async function receive(e:Event){const raw=JSON.stringify({events:[e]});const signature=createHmac("sha256","FAKE_LOCAL_SECRET").update(raw).digest("base64");return receiveDraftEvents(raw,signature,context.store,context.bindings,"FAKE_LOCAL_SECRET");}
+    for(const [i,text] of ["試算表の作成をお願いします。対象は11月分です。","売上の集計をお願いします。対象は11月分です。","役員賞与の支給日を変更できますか。"].entries()){
+      clock+=1000;const e=marker(s,"customer");e.webhookEventId=`FAKE_QUESTION_${i}`;e.message={id:`FAKE_QUESTION_${i}`,type:"text",text};
+      assert.equal((await receive(e)).status,200);clock+=3000;
+      await drainGroupDrafts({store:context.store,bindings:context.bindings,notify:async()=>{notifications++;},liveNotify:true});
+      await receive(e);const status=await liveStatus(store);
+      assert.equal(status.kind,"line-only");assert.equal(status.previews?.length,i+1);
+      assert.equal(status.previews?.at(-1)?.mode,"mock");assert.equal(status.previews?.at(-1)?.postedAt,clock-3000);
+      assert.equal(status.previews?.at(-1)?.createdAt,clock);
+    }
+    assert.equal(notifications,0);
+    clock+=1000;const staff=marker(s,"staff");staff.webhookEventId="FAKE_STAFF_REPLY";staff.message={id:"FAKE_STAFF_REPLY",type:"text",text:"こちらで確認します。少々お待ちください。"};
+    assert.equal((await receive(staff)).status,200);
+    const status=await liveStatus(store);
+    assert.equal(status.received?.customer,3);assert.equal(status.received?.staff,1);
+    assert.ok(status.previews?.every(p=>p.status==="revoked"&&p.reply===undefined));
+    assert.equal(status.pending,0);
+    await stopLiveTest(store);assert.deepEqual(await liveStatus(store),{active:false});
+    assert.equal((await store.read(bindingKey(b))).messages.length,0);
+  } finally {Date.now=actualNow;}
+});

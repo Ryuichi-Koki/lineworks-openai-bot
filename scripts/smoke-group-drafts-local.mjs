@@ -65,13 +65,18 @@ await withServer(18768,true,async base=>{
   await status(base+'/preview/line-drafts/live',{},200);
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',body:'{"action":"status"}'},401);
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"invalid"}'},400);
+  for(const body of ['{"action":"start","kind":"customer-only"}','{"action":"start","groupId":"FAKE_GROUP"}','{"action":"status","kind":"line-only"}','null','{']) {
+    await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body},400);
+  }
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:' '.repeat(101)},413);
   // No live Redis configured: fail closed instead of persisting to process memory.
   await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"start"}'},409);
+  await status(base+'/api/internal/line-drafts/live-test',{method:'POST',headers:{Authorization:`Bearer ${secret}`},body:'{"action":"start","kind":"line-only"}'},409);
   for(const path of ['/admin/members','/billing/manage','/privacy','/api/line/callback','/api/lineworks/callback','/api/stripe/webhook','/api/internal/line-drafts','/api/internal/tax-review-deliveries']) {
     await status(base+path,{method:path.startsWith('/api/')?'POST':'GET',body:path.startsWith('/api/')?'{}':undefined},404);
   }
   const html=await(await fetch(base+'/preview/line-drafts/live')).text();
+  assert.ok(html.includes('通常LINEのみ（先に確認）')&&html.includes('LINE WORKS混在（比較試験）'));checks++;
   const script=html.match(/src="([^\"]*\/_next\/static\/[^\"]+\.js[^\"]*)"/);
   assert.ok(script,'live page has a static client script');
   await status(new URL(script[1].replaceAll('&amp;','&'),base),{},200);

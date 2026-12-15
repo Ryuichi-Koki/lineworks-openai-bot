@@ -3,23 +3,40 @@ import { RETENTION_MS, bindingKey, type Binding, type Event } from "./core.ts";
 import { redisDraftStore, type DraftStore } from "./store.ts";
 
 export const liveTestEnabled = () => process.env.VERCEL_ENV === "preview" && process.env.LINE_DRAFT_INTERNAL_TEST_ENABLED === "true";
+export type TestKind = "line-only" | "mixed";
+export const isTestKind = (value: unknown): value is TestKind => value === "line-only" || value === "mixed";
+type LiveCommand = { action: "start"; kind: TestKind } | { action: "status" | "drain" | "stop" };
+export function parseLiveCommand(raw: string): LiveCommand | null {
+  let command: unknown;
+  try { command = JSON.parse(raw); } catch { return null; }
+  if (!command || typeof command !== "object" || Array.isArray(command)) return null;
+  const fields = command as Record<string, unknown>;
+  if (fields.action === "start") {
+    if (Object.keys(fields).some(key => key !== "action" && key !== "kind")) return null;
+    if (fields.kind !== undefined && !isTestKind(fields.kind)) return null;
+    return { action: "start", kind: fields.kind ?? "mixed" };
+  }
+  if (Object.keys(fields).length === 1 && (fields.action === "status" || fields.action === "drain" || fields.action === "stop")) return { action: fields.action };
+  return null;
+}
 type Role = "customer" | "staff";
 type Receipt = { userId: string | null; postedAt: number; receivedAt: number };
-export type TestSession = { id: string; code: string; startedAt: number; expiresAt: number; sourceType?: "group" | "room"; conversationId?: string; customer?: Receipt; staff?: Receipt; conflict: boolean };
+export type TestSession = { id: string; code: string; kind?: TestKind; startedAt: number; expiresAt: number; sourceType?: "group" | "room"; conversationId?: string; customer?: Receipt; staff?: Receipt; conflict: boolean };
 export function parseSession(json: string | null, now = Date.now()): TestSession | null {
   if (!json) return null;
   const s = JSON.parse(json) as TestSession;
-  if (!s || typeof s.id !== "string" || typeof s.code !== "string" || !Number.isFinite(s.expiresAt) || s.expiresAt <= now) return null;
+  if (!s || typeof s.id !== "string" || typeof s.code !== "string" || (s.kind !== undefined && !isTestKind(s.kind)) || !Number.isFinite(s.expiresAt) || s.expiresAt <= now) return null;
   return s;
 }
 export const enrollmentText = (s: TestSession, role: Role) => `[ApexBrain:${s.code}:${role}]`;
 export function testBinding(s: TestSession): Binding | null {
   if (s.conflict || !s.sourceType || !s.conversationId || !s.customer?.userId || !s.staff?.userId || s.customer.userId === s.staff.userId) return null;
-  return { groupId: s.conversationId, sourceType: s.sourceType, label: "所内混在テスト", customers: [s.customer.userId], staff: [s.staff.userId], registeredAt: s.startedAt, expiresAt: s.expiresAt };
+  return { groupId: s.conversationId, sourceType: s.sourceType, label: s.kind === "line-only" ? "所内通常LINEテスト" : "所内混在テスト", customers: [s.customer.userId], staff: [s.staff.userId], registeredAt: s.startedAt, expiresAt: s.expiresAt };
 }
-export async function startLiveTest(store = redisDraftStore()) {
+export async function startLiveTest(store = redisDraftStore(), kind: TestKind = "mixed") {
+  if (!isTestKind(kind)) throw new Error("Invalid test kind");
   const startedAt = Date.now();
-  const session: TestSession = { id: randomUUID(), code: randomBytes(12).toString("hex"), startedAt, expiresAt: startedAt + RETENTION_MS, conflict: false };
+  const session: TestSession = { id: randomUUID(), code: randomBytes(12).toString("hex"), kind, startedAt, expiresAt: startedAt + RETENTION_MS, conflict: false };
   if (!await store.startTest(JSON.stringify(session),session)) throw new Error("A test session is already active");
   return session;
 }
@@ -74,8 +91,9 @@ export async function liveStatus(store = redisDraftStore()) {
   const {session:s,bindings} = await liveContext(store);
   if (!s) return { active:false };
   const state = bindings.length ? await store.read(bindingKey(bindings[0])) : null;
-  return { active:true, expiresAt:s.expiresAt, sourceType:s.sourceType ?? null, conflict:s.conflict,
-    enrollment:{ customer:{received:!!s.customer,identified:!!s.customer?.userId},staff:{received:!!s.staff,identified:!!s.staff?.userId} },
+  const receipt = (r?: Receipt) => ({received:!!r,identified:!!r?.userId,postedAt:r?.postedAt ?? null,receivedAt:r?.receivedAt ?? null});
+  return { active:true, kind:s.kind ?? "mixed", expiresAt:s.expiresAt, sourceType:s.sourceType ?? null, conflict:s.conflict,
+    enrollment:{ customer:receipt(s.customer),staff:receipt(s.staff) },
     registration:bindings.length ? "ready" : "waiting-or-unidentifiable", customerText:enrollmentText(s,"customer"),staffText:enrollmentText(s,"staff"),
     received:state ? {customer:state.messages.filter(m=>m.role==="customer").length,staff:state.messages.filter(m=>m.role==="staff").length} : {customer:0,staff:0},
     pending:state?.pending.length ?? 0, failure:state?.failure ?? null,

@@ -1,6 +1,6 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
-import { liveStatus, liveTestEnabled, startLiveTest, stopLiveTest } from "@/lib/lineDrafts/liveTest";
+import { liveStatus, liveTestEnabled, parseLiveCommand, startLiveTest, stopLiveTest } from "@/lib/lineDrafts/liveTest";
 import { draftReceiverEnabled, drainGroupDrafts } from "@/lib/lineDrafts/service";
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -17,8 +17,9 @@ export async function POST(request: Request) {
   let raw=""; const reader=request.body?.getReader();
   if(reader) while(true) { const {done,value}=await reader.read();if(done)break; if(raw.length+value.byteLength>100){await reader.cancel();return NextResponse.json({error:"Too large"},{status:413,headers});} raw+=new TextDecoder().decode(value); }
   try {
-    const command=JSON.parse(raw) as {action?:string};
-    if(command.action==="start") await startLiveTest();
+    const command=parseLiveCommand(raw);
+    if(!command) return NextResponse.json({error:"Invalid command"},{status:400,headers});
+    if(command.action==="start") await startLiveTest(undefined,command.kind);
     else if(command.action==="stop") await stopLiveTest();
     else if(command.action==="drain") await drainGroupDrafts();
     else if(command.action!=="status") return NextResponse.json({error:"Invalid command"},{status:400,headers});
