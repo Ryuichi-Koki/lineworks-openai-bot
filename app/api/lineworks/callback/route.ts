@@ -1,5 +1,6 @@
 import {
   handleConsultationReplyStart,
+  handleConsultationClose,
   handleConsultationReplyText,
   handleConsultationSend,
   handleConsultationEdit,
@@ -96,6 +97,7 @@ function getConsultationAction(
     (action !== "reply" &&
       action !== "send" &&
       action !== "edit" &&
+      action !== "close" &&
       action !== "cancel")
   ) {
     return null;
@@ -106,6 +108,7 @@ function getConsultationAction(
     reviewerUserId,
     channelId: getConversationId(event, reviewerUserId),
     replyKey: values.get("replyKey") ?? undefined,
+    inboundId: values.get("inbound") ?? undefined,
   };
 }
 
@@ -416,6 +419,8 @@ export async function POST(request: Request): Promise<NextResponse> {
       result = await handleRejection(approval.approvalId, approval.reviewerUserId, approval.revision);
     } else if (approval?.action === "revise") {
       result = await handleRevisionRequest(approval);
+    } else if (consultation?.action === "close") {
+      result = await handleConsultationClose(consultation);
     } else if (consultation?.action === "reply") {
       result = await handleConsultationReplyStart(consultation);
     } else if (consultation?.action === "send") {

@@ -12,6 +12,7 @@ import {
 } from "../lib/approvals/store.ts";
 import {
   handleConsultationCancel,
+  handleConsultationClose,
   handleConsultationEdit,
   handleConsultationReplyStart,
   handleConsultationReplyText,
@@ -19,6 +20,10 @@ import {
   type ConsultationActionEvent,
 } from "../lib/tax/consultationReplyService.ts";
 
+import {
+  activeConsultation, FOLLOWUP_MS, isOpenForCustomer, retryConsultationInbound, routeToConsultation,
+} from "../lib/tax/consultationInbound.ts";
+import { consultationIdForEvent } from "../lib/tax/consultationService.ts";
 type Content = { type: string; text?: string; contentText?: string; actions?: Array<{ label: string; postback: string }> };
 type Push = { to: string; messages: Array<{ type: string; text: string }>; retryKey: string };
 const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -90,7 +95,7 @@ function buttonEvent(event: ConsultationActionEvent, label: string): Consultatio
   const action = staffMessages.flatMap(content => content.actions ?? []).reverse().find(action => action.label === label);
   assert.ok(action, `Expected ${label} button`);
   const params = new URLSearchParams(action.postback);
-  return { ...event, action: params.get("action") as ConsultationActionEvent["action"], replyKey: params.get("replyKey") ?? undefined };
+  return { ...event, action: params.get("action") as ConsultationActionEvent["action"], replyKey: params.get("replyKey") ?? undefined, inboundId: params.get("inbound") ?? undefined };
 }
 
 async function draft(event: ConsultationActionEvent, text: string) {
@@ -98,6 +103,85 @@ async function draft(event: ConsultationActionEvent, text: string) {
   assert.equal((await handleConsultationReplyText(event.reviewerUserId, event.channelId, text)).status, "consultation_confirming");
   return buttonEvent(event, "公式LINEへ送信");
 }
+
+async function paidCase(status: "waiting_reply" | "sent" = "sent") {
+  process.env.MEMBERSHIP_BILLING_ENABLED = "true";
+  const eventId = "stripe:" + randomUUID() + ":tax_review";
+  const userId = randomUUID();
+  const lookup = async () => ({ eventId, customerText: "相談本文", status: "completed", createdAt: Date.now() });
+  const id = consultationIdForEvent(eventId);
+  const earlier = new Date(Date.now() - 2 * 3600000).toISOString();
+  const record = { id, lineUserId: userId, status, createdAt: earlier, updatedAt: earlier,
+    lineRetryKey: randomUUID(), staffContext: "保管中の相談", replyText: "最初の回答" };
+  await createConsultation(record);
+  const incoming = { userId, eventId: randomUUID(), text: "AIではなく税理士さんにお願いします" };
+  const event: ConsultationActionEvent = { consultationId: id, action: "reply", reviewerUserId: randomUUID(), channelId: "test-channel" };
+  return { record, lookup, incoming, event };
+}
+
+test("既存の回答済み相談も最新回答から72時間未満だけ有効。終了・別人・未購入を区別", async () => {
+  const { record, lookup, incoming } = await paidCase();
+  const expires = Date.parse(record.updatedAt) + FOLLOWUP_MS;
+  assert.equal(isOpenForCustomer(record, expires - 1), true);
+  assert.equal(isOpenForCustomer(record, expires), false);
+  assert.equal(isOpenForCustomer({ ...record, closedAt: record.updatedAt }), false);
+  assert.equal(await activeConsultation(incoming.userId, async () => null), null);
+  await assert.rejects(activeConsultation("someone-else", lookup), /owner/);
+  assert.equal(await routeToConsultation(incoming, lookup), true);
+  assert.equal(await routeToConsultation(incoming, lookup), true);
+  assert.equal(pushes.length, 0);
+  assert.equal(staffMessages.length, 2);
+  assert.ok(staffMessages[0].text?.includes(incoming.text));
+  assert.ok(staffMessages[0].text?.includes(record.id));
+  assert.equal((await getConversationHistory(incoming.userId)).length, 1);
+});
+
+test("回答前・作成中の長文も欠落なくマスクして担当者に転送し、回答ごとに期限を延ばす", async () => {
+  const { record, lookup, incoming, event } = await paidCase("waiting_reply");
+  assert.equal(await routeToConsultation(incoming, lookup), true);
+  assert.equal((await handleConsultationReplyStart(event)).status, "consultation_drafting");
+  const text = "あ".repeat(1699) + "😀".repeat(1000) + " 口座番号:1234567 終端";
+  await routeToConsultation({ ...incoming, text, eventId: randomUUID() }, lookup);
+  const all = staffMessages.map(m => m.text ?? "").join("");
+  assert.equal(all.includes("1234567"), false);
+  assert.equal((all.match(/😀/gu) ?? []).length, 1000);
+  assert.match(all, /終端/);
+  assert.equal(pushes.length, 0);
+  await handleConsultationReplyText(event.reviewerUserId, event.channelId, "確認です");
+  await handleConsultationSend(buttonEvent(event, "公式LINEへ送信"));
+  const sent = await getConsultation(record.id);
+  assert.ok(sent?.lastAnsweredAt && sent.lastAnsweredAt > record.updatedAt);
+  assert.match(pushes[0].messages[0].text, /72時間/);
+  const stale = buttonEvent(event, "相談終了");
+  await routeToConsultation({ ...incoming, eventId: randomUUID() }, lookup);
+  assert.equal((await handleConsultationClose(stale)).status, "consultation_unchanged");
+  assert.equal((await handleConsultationClose(buttonEvent(event, "相談終了"))).status, "consultation_closed");
+  assert.equal(await routeToConsultation({ ...incoming, eventId: randomUUID() }, lookup), false);
+  assert.equal((await handleConsultationReplyStart(event)).status, "consultation_closed");
+  assert.equal(pushes.length, 1);
+});
+
+test("追加回答の取消では期限を延長せず、古い終了ボタンからその後の回答を閉じない", async () => {
+  const { record, event } = await paidCase();
+  await draft(event, "送らない回答");
+  await handleConsultationCancel(buttonEvent(event, "中止"));
+  assert.equal((await getConsultation(record.id))?.lastAnsweredAt, record.updatedAt);
+  await handleConsultationSend(await draft(event, "新しい回答"));
+  const old = buttonEvent(event, "相談終了");
+  await handleConsultationSend(await draft(event, "追記"));
+  assert.equal((await handleConsultationClose(old)).status, "consultation_unchanged");
+});
+
+test("WORKSボタン通知のみ失敗時は本文を二重送信せず、再試行しても顧客への送信はゼロ", async () => {
+  const { lookup, incoming } = await paidCase();
+  sentNotificationFailures = 1;
+  assert.equal(await routeToConsultation(incoming, lookup), true);
+  await retryConsultationInbound();
+  await retryConsultationInbound();
+  assert.equal(staffMessages.filter(c => c.text).length, 1);
+  assert.equal(staffMessages.filter(c => c.actions).length, 2);
+  assert.equal(pushes.length, 0);
+});
 
 test("LINE WORKSで1通目・追加2通目・追加3通目を確認後に同じ相談者へ送れる", async () => {
   const { record, event } = await setup();

@@ -175,20 +175,40 @@ export async function sendStaffConsultationConfirmation(
   });
 }
 
+export function consultationActions(record: ConsultationRecord) {
+  const base = `consultationId=${encodeURIComponent(record.id)}`;
+  const actions = [{
+    type: "message",
+    label: record.status === "waiting_reply" ? "この相談に回答" : "追加回答",
+    postback: `${base}&action=reply`,
+  }];
+  if (record.status === "sent" && !record.closedAt) {
+    actions.push({
+      type: "message",
+      label: "相談終了",
+      postback: `${base}&action=close&replyKey=${encodeURIComponent(record.lineRetryKey)}&inbound=${record.lastInboundId ?? ""}`,
+    });
+  }
+  return actions;
+}
+
+export async function sendStaffInboundActions(record: ConsultationRecord): Promise<void> {
+  if (record.closedAt) return;
+  await sendStaffContent({
+    type: "button_template",
+    contentText: `受付ID: ${record.id}\nこの受付に対する返信を作成できます。`,
+    actions: consultationActions(record),
+  });
+}
+
 export async function sendStaffConsultationSent(record: ConsultationRecord): Promise<void> {
   await sendStaffContent({
     type: "button_template",
     contentText: [
       "公式LINEへ回答を送信しました。",
       `受付ID: ${record.id}`,
-      "続きや補足を送る場合は「追加回答」を押してください。",
+      "追加質問は最新の回答から72時間、ここに届きます。「相談終了」で通常のAI回答に戻ります。",
     ].join("\n"),
-    actions: [
-      {
-        type: "message",
-        label: "追加回答",
-        postback: `consultationId=${encodeURIComponent(record.id)}&action=reply`,
-      },
-    ],
+    actions: consultationActions(record),
   });
 }

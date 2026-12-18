@@ -3,6 +3,7 @@ import {
   appendAuditRecord,
   beginConsultationReply,
   cancelConsultationReply,
+  closeConsultation,
   completeConsultationReply,
   createConsultationReplySession,
   deleteConsultationReplySession,
@@ -25,7 +26,8 @@ import { markAsTaxProfessionalReply } from "./hybridService.ts";
 
 export type ConsultationActionEvent = {
   consultationId: string;
-  action: "reply" | "send" | "edit" | "cancel";
+  action: "reply" | "send" | "edit" | "cancel" | "close";
+  inboundId?: string;
   reviewerUserId: string;
   channelId: string;
   replyKey?: string;
@@ -48,6 +50,16 @@ function matchesSession(
   );
 }
 
+export async function handleConsultationClose(event: ConsultationActionEvent): Promise<Result> {
+  const closed = event.replyKey && await closeConsultation(event.consultationId, event.replyKey, event.inboundId ?? "");
+  await sendStaffChannelMessage([
+    closed ? "相談を終了しました。以降の通常メッセージはAI回答に戻ります。"
+      : "このボタンは無効です。最新の質問・回答と終了状況をご確認ください。",
+    `受付ID: ${event.consultationId}`,
+  ].join("\n"));
+  return { status: closed ? "consultation_closed" : "consultation_unchanged" };
+}
+
 export async function handleConsultationReplyStart(event: ConsultationActionEvent): Promise<Result> {
   if (await getRevisionSession(event.channelId, event.reviewerUserId)) {
     await sendStaffChannelMessage("返信案の修正を完了してから、個別相談への回答を開始してください。");
@@ -61,6 +73,10 @@ export async function handleConsultationReplyStart(event: ConsultationActionEven
   if (!current) {
     await sendStaffChannelMessage(`対象の相談が見つかりません。受付IDをご確認ください。\n受付ID: ${event.consultationId}`);
     return { status: "not_found" };
+  }
+  if (current.closedAt) {
+    await sendStaffChannelMessage("この相談はすでに終了しています。");
+    return { status: "consultation_closed" };
   }
   if (current.status !== "waiting_reply" && current.status !== "sent") {
     await sendStaffChannelMessage(`この相談は回答作成中または送信処理中です。現在の回答を完了してから追加してください。\n受付ID: ${event.consultationId}`);
@@ -132,7 +148,7 @@ export async function handleConsultationSend(event: ConsultationActionEvent): Pr
   if (!matchesSession(event, session, current) || !current || session.stage !== "confirming") {
     // Preserve recovery for replies sent by the historical receipt/reply-key bug.
     // New replies never use this path: old confirmations cannot send their body.
-    if (event.replyKey === undefined && current?.status === "sent" && current.replyText && current.replyProtocol !== "versioned") {
+    if (event.replyKey === undefined && current?.status === "sent" && !current.closedAt && current.replyText && current.replyProtocol !== "versioned") {
       const sentReply = markAsTaxProfessionalReply(current.replyText);
       await pushLineMessage(current.lineUserId, sentReply, deriveLineRetryKey(current.lineRetryKey, "tax-professional-reply"));
       await appendAuditRecord({ approvalId: current.id, eventType: "reply_sent", recordedAt: new Date().toISOString(), answer: sentReply, reviewerUserId: event.reviewerUserId });

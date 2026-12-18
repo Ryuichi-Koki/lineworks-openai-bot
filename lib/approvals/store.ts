@@ -43,6 +43,9 @@ export type ConsultationRecord = {
   lineUserId: string;
   staffContext: string;
   status: ConsultationStatus;
+  lastAnsweredAt?: string;
+  closedAt?: string;
+  lastInboundId?: string;
   lineRetryKey: string;
   replyText?: string;
   reviewerUserId?: string;
@@ -559,7 +562,7 @@ export async function createConsultation(record: ConsultationRecord): Promise<bo
     `${CONSULTATION_KEY_PREFIX}${record.id}`,
     JSON.stringify(record),
     "EX",
-    String(Number(process.env.APPROVAL_TTL_SECONDS) || DEFAULT_TTL_SECONDS),
+    String(Math.max(DEFAULT_TTL_SECONDS, Number(process.env.APPROVAL_TTL_SECONDS) || 0)),
     "NX",
   ]);
   return result === "OK";
@@ -645,9 +648,10 @@ export async function beginConsultationReply(
   const updatedAt = new Date().toISOString();
   if (!getRedisConfig()) {
     const current = consultationMemoryStore.get(id);
-    if (!current || current.status !== expectedStatus) return null;
+    if (!current || current.closedAt || current.status !== expectedStatus) return null;
     const updated: ConsultationRecord = {
       ...current,
+      lastAnsweredAt: current.lastAnsweredAt ?? (expectedStatus === "sent" ? current.updatedAt : undefined),
       replyBeforeDraft: {
         status: expectedStatus,
         lineRetryKey: current.lineRetryKey,
@@ -670,6 +674,8 @@ export async function beginConsultationReply(
     "if not raw then return nil end",
     "local item = cjson.decode(raw)",
     "if item.status ~= ARGV[1] then return nil end",
+    "if item.closedAt then return nil end",
+    "if item.status == 'sent' then item.lastAnsweredAt = item.lastAnsweredAt or item.updatedAt end",
     "item.replyBeforeDraft = {status=item.status, lineRetryKey=item.lineRetryKey, replyText=item.replyText, reviewerUserId=item.reviewerUserId, replyProtocol=item.replyProtocol}",
     "item.status = 'drafting'",
     "item.replyProtocol = 'versioned'",
@@ -766,7 +772,7 @@ export async function completeConsultationReply(
   if (!getRedisConfig()) {
     const latest = consultationMemoryStore.get(id);
     if (!latest || latest.status !== "sending" || latest.lineRetryKey !== lineRetryKey) return null;
-    const updated: ConsultationRecord = { ...latest, status: "sent", updatedAt: now, replyProtocol: "versioned" };
+    const updated: ConsultationRecord = { ...latest, status: "sent", updatedAt: now, lastAnsweredAt: now, replyProtocol: "versioned" };
     delete updated.replyBeforeDraft;
     consultationMemoryStore.set(id, updated);
     await appendConversationMessage(updated.lineUserId, message);
@@ -787,11 +793,13 @@ export async function completeConsultationReply(
     "redis.call('LTRIM', KEYS[3], -100, -1)",
     "redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))",
     "item.status = 'sent'",
+    "item.lastAnsweredAt = ARGV[3]",
     "item.replyProtocol = 'versioned'",
     "item.replyBeforeDraft = nil",
     "item.updatedAt = ARGV[3]",
     "local encoded = cjson.encode(item)",
     "redis.call('SET', KEYS[1], encoded, 'KEEPTTL')",
+    "if redis.call('TTL', KEYS[1]) < 345600 then redis.call('EXPIRE', KEYS[1], 345600) end",
     "return encoded",
   ].join("\n");
   const value = await redisCommand<string | null>([
@@ -801,6 +809,117 @@ export async function completeConsultationReply(
     String(conversationMaxMessages()), String(conversationTtlSeconds()), String(AUDIT_TTL_SECONDS),
   ]);
   return value ? (JSON.parse(value) as ConsultationRecord) : null;
+}
+
+// Compare against both the last answer and the latest customer message. An old
+// button must never close a consultation after another message arrived.
+export async function closeConsultation(id: string, answerKey: string, inboundId: string): Promise<boolean> {
+  const now = new Date().toISOString();
+  if (!getRedisConfig()) {
+    const row = consultationMemoryStore.get(id);
+    if (!row || row.closedAt || row.status !== "sent" || row.lineRetryKey !== answerKey ||
+        (row.lastInboundId ?? "") !== inboundId) return false;
+    consultationMemoryStore.set(id, { ...row, closedAt: now });
+    return true;
+  }
+  const script = `
+    local raw = redis.call('GET',KEYS[1])
+    if not raw then return 0 end
+    local row = cjson.decode(raw)
+    if row.closedAt or row.status ~= 'sent' or row.lineRetryKey ~= ARGV[1]
+       or (row.lastInboundId or '') ~= ARGV[2] then return 0 end
+    row.closedAt = ARGV[3]
+    redis.call('SET',KEYS[1],cjson.encode(row),'KEEPTTL')
+    return 1`;
+  return await redisCommand<number>(["EVAL", script, "1", CONSULTATION_KEY_PREFIX + id, answerKey, inboundId, now]) === 1;
+}
+
+export type ConsultationInbound = {
+  id: string;
+  consultationId: string;
+  text: string;
+  createdAt: string;
+  nextPart: number;
+  historical?: boolean;
+};
+
+const inboundQueue = "apexbrain:consultation-inbound-queue";
+const inboundPrefix = "apexbrain:consultation-inbound:";
+const memoryInbound = new Map<string, ConsultationInbound | null>();
+
+// Persist before contacting WORKS. The queue only contains redacted text and
+// opaque IDs. A delivered marker prevents re-enqueuing a retried webhook.
+export async function enqueueInbound(record: ConsultationRecord, job: ConsultationInbound) {
+  const message: ConversationMessage = { role: "customer", text: job.text, createdAt: job.createdAt };
+  if (!getRedisConfig()) {
+    if (memoryInbound.has(job.id)) return false;
+    const row = consultationMemoryStore.get(record.id);
+    if (!row || row.lineUserId !== record.lineUserId) throw new Error("Invalid consultation");
+    memoryInbound.set(job.id, job);
+    consultationMemoryStore.set(row.id, { ...row, lastInboundId: job.id });
+    await appendConversationMessage(record.lineUserId, message);
+    return true;
+  }
+  const script = `
+    if redis.call('EXISTS',KEYS[1]) == 1 then return 0 end
+    local row = cjson.decode(redis.call('GET',KEYS[3]))
+    if row.lineUserId ~= ARGV[5] then return redis.error_reply('Invalid consultation') end
+    row.lastInboundId = ARGV[2]
+    redis.call('SET',KEYS[3],cjson.encode(row),'KEEPTTL')
+    redis.call('RPUSH',KEYS[4],ARGV[6])
+    redis.call('LTRIM',KEYS[4],-tonumber(ARGV[7]),-1)
+    redis.call('EXPIRE',KEYS[4],tonumber(ARGV[8]))
+    redis.call('ZADD',KEYS[2],ARGV[3],ARGV[2])
+    redis.call('SET',KEYS[1],ARGV[1],'EX',ARGV[4])
+    return 1`;
+  return await redisCommand<number>(["EVAL", script, "4", inboundPrefix + job.id, inboundQueue,
+    CONSULTATION_KEY_PREFIX + record.id, conversationKey(record.lineUserId),
+    JSON.stringify(job), job.id, String(Date.now() + 300_000), String(DEFAULT_TTL_SECONDS),
+    record.lineUserId, JSON.stringify(message), String(conversationMaxMessages()), String(conversationTtlSeconds())]) === 1;
+}
+
+// Recovery is staff-only. It must not touch the original messages, answers,
+// usage counters or the 72-hour clock.
+export async function queueHistoricalInbound(job: ConsultationInbound) {
+  if (!job.historical || !getRedisConfig()) throw new Error("Expected a stored historical message");
+  return await redisCommand<number>(["EVAL", `
+    if redis.call('EXISTS',KEYS[1]) == 1 then return 0 end
+    redis.call('ZADD',KEYS[2],ARGV[1],ARGV[2])
+    redis.call('SET',KEYS[1],ARGV[3],'EX',ARGV[4])
+    return 1`, "2", inboundPrefix + job.id, inboundQueue, String(Date.now()), job.id,
+    JSON.stringify(job), String(DEFAULT_TTL_SECONDS)]) === 1;
+}
+
+export async function saveInboundProgress(job: ConsultationInbound, done: boolean) {
+  if (!getRedisConfig()) {
+    memoryInbound.set(job.id, done ? null : job);
+    return;
+  }
+  if (!done) {
+    await redisCommand(["SET", inboundPrefix + job.id, JSON.stringify(job), "XX", "KEEPTTL"]);
+    return;
+  }
+  await redisCommand(["EVAL", `
+    redis.call('SET',KEYS[1],'done','EX',ARGV[2])
+    return redis.call('ZREM',KEYS[2],ARGV[1])`, "2", inboundPrefix + job.id, inboundQueue, job.id, String(DEFAULT_TTL_SECONDS)]);
+}
+
+export async function claimInboundRetries(): Promise<ConsultationInbound[]> {
+  if (!getRedisConfig()) return [...memoryInbound.values()].filter((job): job is ConsultationInbound => Boolean(job));
+  const now = Date.now();
+  const values = await redisCommand<string[]>(["EVAL", `
+    local result = {}
+    for _,id in ipairs(redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',ARGV[1],'LIMIT',0,10)) do
+      local raw = redis.call('GET',ARGV[3] .. id)
+      if raw and raw ~= 'done' then
+        redis.call('ZADD',KEYS[1],ARGV[2],id)
+        table.insert(result,raw)
+      else
+        redis.call('ZREM',KEYS[1],id)
+      end
+    end
+    return result`, "1", inboundQueue, String(now), String(now + 300_000), inboundPrefix]);
+  return values.map(value => JSON.parse(value) as ConsultationInbound);
 }
 
 export async function createConsultationReplySession(

@@ -151,6 +151,12 @@ test(
       `;
       assert.equal(String(finished[0].review_status), "submitted");
       assert.equal(String(finished[0].payment_status), "consumed");
+      const { latestConsultationJob } = await store();
+      const latest = await latestConsultationJob(lineUserId);
+      assert.equal(latest?.eventId, `stripe:cs_test_${payment.id}:tax_review`);
+      assert.equal(await latestConsultationJob(testLineUserId("other")), null);
+      await sql`update tax_review_payments set status = 'refunded' where id = ${payment.id}`;
+      assert.equal(await latestConsultationJob(lineUserId), null);
     } finally {
       await cleanupLineUser(lineUserId);
     }

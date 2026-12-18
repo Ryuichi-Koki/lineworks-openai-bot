@@ -1,6 +1,7 @@
 import { timingSafeEqual } from "node:crypto";
 import { NextResponse } from "next/server";
 import { reconcileTaxReviewDeliveries } from "@/lib/tax/deliveryQueue";
+import { retryConsultationInbound } from "@/lib/tax/consultationInbound";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -26,6 +27,7 @@ export async function GET(request: Request): Promise<NextResponse> {
   ) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
+  await retryConsultationInbound().catch(() => console.error("Consultation retry queue unavailable"));
   const result = await reconcileTaxReviewDeliveries();
   return NextResponse.json({ ok: true, ...result });
 }

@@ -84,13 +84,17 @@ export function buildConsultationStaffContext(input: {
   ].join("\n");
 }
 
+export function consultationIdForEvent(eventId: string) {
+  return createHash("sha256").update(eventId).digest("hex").slice(0, 32);
+}
+
 export async function prepareTaxProfessionalReview(input: {
   eventId: string;
   userId: string;
   customerText: string;
 }): Promise<PreparedTaxProfessionalReview> {
   const conversationHistory = await getConversationHistory(input.userId);
-  const id = createHash("sha256").update(input.eventId).digest("hex").slice(0, 32);
+  const id = consultationIdForEvent(input.eventId);
   const now = new Date().toISOString();
   const existing = await getConsultation(id);
   if (existing) {

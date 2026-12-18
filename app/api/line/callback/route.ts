@@ -22,6 +22,7 @@ import {
   legalConsentRequired,
 } from "@/lib/legal/config";
 import { verifyLineSignature } from "@/lib/line/verifySignature";
+import { activeConsultation, ACTIVE_GUIDE, routeToConsultation } from "@/lib/tax/consultationInbound";
 import {
   fetchLineDisplayName,
   fetchLineMembership,
@@ -108,6 +109,7 @@ export const runtime = "nodejs";
 type LineEvent = {
   type?: unknown;
   webhookEventId?: unknown;
+  deliveryContext?: { isRedelivery?: boolean };
   source?: { type?: unknown; userId?: unknown };
   message?: { type?: unknown; text?: unknown };
   postback?: { data?: unknown };
@@ -174,6 +176,7 @@ type AcceptedLineEvent =
         membershipId: string;
       };
     }
+  | { kind: "attachment"; event: { eventId: string; userId: string; text: string } }
   | { kind: "text"; event: { eventId: string; userId: string; text: string } };
 
 function hybridAutoReplyEnabled(): boolean {
@@ -834,6 +837,8 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
   if (!event) return;
   const safeCustomerText = redactSensitiveText(event.text).slice(0, 8000);
 
+  if (await routeToConsultation(event)) return;
+
   if (isLegalMenuInquiry(event.text)) {
     await pushLineLegalMenu(event.userId, randomUUID());
     return;
@@ -982,6 +987,11 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
     return;
   }
 
+  // Payment may have completed during registration or usage reservation.
+  if (billingActive && await routeToConsultation(event)) {
+    if (reservation?.usageEventId) await cancelUsage(reservation.usageEventId);
+    return;
+  }
   const autoReply = hybridAutoReplyEnabled();
   if (autoReply) {
     await pushLineMessage(
@@ -1013,6 +1023,11 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
       ].join("\n"),
     );
     throw error;
+  }
+  // Suppress in-flight AI answers if checkout finished while generating.
+  if (billingActive && await routeToConsultation(event)) {
+    if (reservation?.usageEventId) await cancelUsage(reservation.usageEventId);
+    return;
   }
   const clarification = isClarificationOnly(generatedDraft.draftReply);
   if (clarification && reservation?.usageEventId) {
@@ -1127,7 +1142,7 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
 export async function POST(request: Request): Promise<NextResponse> {
   const rawBody = await request.text();
   if (!verifyLineSignature(rawBody, request.headers.get("x-line-signature"))) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store", "X-Consultation-Routing": "followup-72h" } });
   }
 
   let body: LineWebhookBody;
@@ -1148,8 +1163,12 @@ export async function POST(request: Request): Promise<NextResponse> {
     if (sourceUserId && !isLineUserAllowed(sourceUserId)) {
       continue;
     }
+    // Redelivery changes this flag on otherwise identical signed events.
+    const hashEvent = event.deliveryContext?.isRedelivery
+      ? { ...event, deliveryContext: { ...event.deliveryContext, isRedelivery: false } }
+      : event;
     const payloadHash = createHash("sha256")
-      .update(JSON.stringify(event))
+      .update(JSON.stringify(hashEvent))
       .digest("hex");
     const followEvent = getFollowEvent(event);
     if (followEvent) {
@@ -1217,6 +1236,14 @@ export async function POST(request: Request): Promise<NextResponse> {
       eventPayloadHashes.set(reviewPostback.eventId, payloadHash);
       continue;
     }
+    if (event.type === "message" && event.source?.type === "user" && sourceUserId &&
+        typeof event.webhookEventId === "string" && typeof event.message?.type === "string" &&
+        ["image", "video", "audio", "file", "location", "sticker"].includes(event.message.type)) {
+      acceptedEvents.push({ kind: "attachment", event: { eventId: event.webhookEventId, userId: sourceUserId,
+        text: `［${event.message.type}］テキスト以外の投稿です。添付内容は転送されていません。` } });
+      eventPayloadHashes.set(event.webhookEventId, payloadHash);
+      continue;
+    }
     const textEvent = getTextEvent(event);
     if (textEvent) {
       acceptedEvents.push({ kind: "text", event: textEvent });
@@ -1241,7 +1268,15 @@ export async function POST(request: Request): Promise<NextResponse> {
         continue;
       }
       try {
-        if (accepted.kind === "onboarding") {
+        if (accepted.kind === "attachment") {
+          await routeToConsultation(accepted.event);
+        } else if (
+          (accepted.kind === "question_help" || accepted.kind === "review" ||
+           accepted.kind === "paid_membership" || accepted.kind === "pricing") &&
+          await activeConsultation(accepted.event.userId)
+        ) {
+          await pushLineMessage(accepted.event.userId, ACTIVE_GUIDE, randomUUID());
+        } else if (accepted.kind === "onboarding") {
           if (legalConsentRequired()) {
             await showLegalConsentPrompt(accepted.event.userId);
           } else {

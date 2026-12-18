@@ -892,6 +892,25 @@ export async function enqueueMissingPaidTaxReviewDeliveries(): Promise<number> {
   return rows.length;
 }
 
+// Resolve the same event ID used by prepareTaxProfessionalReview, including
+// pre-deployment purchases. Never fall back to an older case after a refund.
+export async function latestConsultationJob(lineUserId: string) {
+  const sql = database();
+  const [row] = await sql`
+    select j.event_id, j.status, j.created_at, j.payment_id, p.status as payment_status,
+           r.question_summary
+    from tax_review_delivery_jobs j
+    join review_requests r on r.id = j.review_request_id
+    left join tax_review_payments p on p.id = j.payment_id
+    where j.line_user_id = ${lineUserId}
+    order by j.created_at desc, j.id desc limit 1
+  `;
+  if (!row || row.status === "canceled" ||
+      (row.payment_id && !["paid", "consumed", "partially_refunded"].includes(String(row.payment_status)))) return null;
+  return { eventId: String(row.event_id), customerText: String(row.question_summary),
+    status: String(row.status), createdAt: new Date(String(row.created_at)).getTime() };
+}
+
 export async function claimTaxReviewDeliveryJobs(
   limit = 10,
 ): Promise<TaxReviewDeliveryJob[]> {
