@@ -8,15 +8,15 @@ import { sendStaffChannelMessage, sendStaffInboundActions } from "../lineworks/c
 import { maskLineOutput } from "../security/redaction.ts";
 import { consultationIdForEvent, prepareTaxProfessionalReview } from "./consultationService.ts";
 
-export const FOLLOWUP_MS = 72 * 60 * 60 * 1000;
+import { deadlineOf, deadlineGuide, LEGACY_WINDOW_MS } from "./consultationDeadline.ts";
 export const ACTIVE_GUIDE = "税理士への個別相談を受付中です。同じご相談の補足や追加質問は、このトークへ文章でお送りください。追加のお支払いは不要です。";
 
 export function isOpenForCustomer(record: ConsultationRecord, now = Date.now()) {
   if (record.closedAt) return false;
   // Existing sent records predate lastAnsweredAt. Drafts and cancellations
   // must not restart the clock.
-  const answered = record.lastAnsweredAt ?? (record.status === "sent" ? record.updatedAt : null);
-  return !answered || now < Date.parse(answered) + FOLLOWUP_MS;
+  const deadline = deadlineOf(record);
+  return deadline === null || now < deadline;
 }
 
 export async function activeConsultation(
@@ -33,11 +33,18 @@ export async function activeConsultation(
     record = (await prepareTaxProfessionalReview({ ...job, userId })).consultation;
   }
   if (!record) {
-    if (job.createdAt > Date.now() - FOLLOWUP_MS) throw new Error("Recent consultation missing");
+    if (job.createdAt > Date.now() - LEGACY_WINDOW_MS) throw new Error("Recent consultation missing");
     return null;
   }
   if (record.lineUserId !== userId || record.id !== id) throw new Error("Consultation owner mismatch");
   return isOpenForCustomer(record) ? record : null;
+}
+
+export async function activeGuideFor(userId: string) {
+  const record = await activeConsultation(userId);
+  if (!record) return null;
+  const deadline = deadlineOf(record);
+  return deadline ? deadlineGuide(deadline, !record.followupUntil) : ACTIVE_GUIDE;
 }
 
 async function deliver(job: ConsultationInbound) {

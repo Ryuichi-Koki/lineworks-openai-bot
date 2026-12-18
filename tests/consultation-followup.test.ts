@@ -8,6 +8,7 @@ import {
   getConsultation,
   getConsultationReplySession,
   getConversationHistory,
+  scheduleExistingDeadline,
   type ConsultationRecord,
 } from "../lib/approvals/store.ts";
 import {
@@ -21,9 +22,11 @@ import {
 } from "../lib/tax/consultationReplyService.ts";
 
 import {
-  activeConsultation, FOLLOWUP_MS, isOpenForCustomer, retryConsultationInbound, routeToConsultation,
+  activeConsultation, isOpenForCustomer, retryConsultationInbound, routeToConsultation,
 } from "../lib/tax/consultationInbound.ts";
 import { consultationIdForEvent } from "../lib/tax/consultationService.ts";
+import { deadlineOf, deadlineText, END_NOTICE } from "../lib/tax/consultationDeadline.ts";
+import { processConsultationNotices } from "../lib/tax/consultationNotices.ts";
 type Content = { type: string; text?: string; contentText?: string; actions?: Array<{ label: string; postback: string }> };
 type Push = { to: string; messages: Array<{ type: string; text: string }>; retryKey: string };
 const privateKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -121,7 +124,7 @@ async function paidCase(status: "waiting_reply" | "sent" = "sent") {
 
 test("既存の回答済み相談も最新回答から72時間未満だけ有効。終了・別人・未購入を区別", async () => {
   const { record, lookup, incoming } = await paidCase();
-  const expires = Date.parse(record.updatedAt) + FOLLOWUP_MS;
+  const expires = Date.parse(record.updatedAt) + 72 * 3600000;
   assert.equal(isOpenForCustomer(record, expires - 1), true);
   assert.equal(isOpenForCustomer(record, expires), false);
   assert.equal(isOpenForCustomer({ ...record, closedAt: record.updatedAt }), false);
@@ -151,7 +154,7 @@ test("回答前・作成中の長文も欠落なくマスクして担当者に�
   await handleConsultationSend(buttonEvent(event, "公式LINEへ送信"));
   const sent = await getConsultation(record.id);
   assert.ok(sent?.lastAnsweredAt && sent.lastAnsweredAt > record.updatedAt);
-  assert.match(pushes[0].messages[0].text, /72時間/);
+  assert.match(pushes[0].messages[0].text, /24時間/);
   const stale = buttonEvent(event, "相談終了");
   await routeToConsultation({ ...incoming, eventId: randomUUID() }, lookup);
   assert.equal((await handleConsultationClose(stale)).status, "consultation_unchanged");
@@ -181,6 +184,62 @@ test("WORKSボタン通知のみ失敗時は本文を二重送信せず、再試
   assert.equal(staffMessages.filter(c => c.text).length, 1);
   assert.equal(staffMessages.filter(c => c.actions).length, 2);
   assert.equal(pushes.length, 0);
+});
+
+test("日本時間の曜日と年越しを含む受付日時", () => {
+  assert.equal(deadlineText(Date.parse("2026-12-21T06:55:17.481Z")), "2026年12月21日（月）15:55");
+  assert.equal(deadlineText(Date.parse("2026-12-31T15:07:59Z")), "2027年1月1日（金）00:07");
+});
+
+test("既存案内の再実行で期限は動かず、次の回答から24時間。期限直前と終了後の二重通知を防止", async () => {
+  const { record, lookup, event } = await paidCase();
+  await scheduleExistingDeadline(record);
+  await scheduleExistingDeadline(record);
+  await processConsultationNotices(lookup);
+  assert.equal(pushes.length, 1);
+  assert.match(pushes[0].messages[0].text, /72時間.*24時間/);
+  assert.ok(pushes[0].messages[0].text.includes(deadlineText(Date.parse(record.updatedAt) + 72 * 3600000)));
+  assert.equal((await getConsultation(record.id))?.updatedAt, record.updatedAt);
+  await handleConsultationSend(await draft(event, "追加回答"));
+  const sent = (await getConsultation(record.id))!;
+  const end = Date.parse(sent.lastAnsweredAt!) + 24 * 3600000;
+  assert.equal(deadlineOf(sent), end);
+  assert.ok(pushes[1].messages[0].text.includes(deadlineText(end)));
+  assert.doesNotMatch(pushes[1].messages[0].text, /72時間/);
+  assert.ok(isOpenForCustomer(sent, end - 1));
+  assert.equal(isOpenForCustomer(sent, end), false);
+  await processConsultationNotices(lookup, end - 1);
+  assert.equal(pushes.length, 2);
+  await processConsultationNotices(lookup, end);
+  await processConsultationNotices(lookup, end + 72 * 3600000);
+  assert.equal(pushes.length, 3);
+  assert.equal(pushes[2].messages[0].text, END_NOTICE);
+  assert.equal(pushes[2].to, record.lineUserId);
+});
+
+test("期限更新前の予約・返金・別の相談に切り替わった場合は終了案内を送らない", async () => {
+  const { record, lookup, event } = await paidCase();
+  await scheduleExistingDeadline(record);
+  await handleConsultationSend(await draft(event, "新しい回答"));
+  await processConsultationNotices(lookup);
+  assert.equal(pushes.length, 1);
+  await processConsultationNotices(async () => null, Date.now() + 24 * 3600000);
+  await processConsultationNotices(async () => ({ eventId: "different" }), Date.now() + 72 * 3600000);
+  assert.equal(pushes.length, 1);
+});
+
+test("手動終了で案内を前倒し、再送は同じキーを使い、旧期限で二重送信しない", async () => {
+  const { event, lookup } = await paidCase();
+  await handleConsultationSend(await draft(event, "回答"));
+  await handleConsultationClose(buttonEvent(event, "相談終了"));
+  pushFailures = 1;
+  const now = Date.now();
+  assert.equal((await processConsultationNotices(lookup, now)).retry, 1);
+  await processConsultationNotices(lookup, now + 300001);
+  await processConsultationNotices(lookup, now + 25 * 3600000);
+  assert.equal(pushes.length, 3);
+  assert.equal(pushes[1].retryKey, pushes[2].retryKey);
+  assert.equal(pushes[2].messages[0].text, END_NOTICE);
 });
 
 test("LINE WORKSで1通目・追加2通目・追加3通目を確認後に同じ相談者へ送れる", async () => {

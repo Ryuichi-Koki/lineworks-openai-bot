@@ -1,4 +1,5 @@
 import type { ReplyDraft } from "../openai/generateReplyDraft.ts";
+import { deadlineGuide, FOLLOWUP_MS } from "./consultationDeadline.ts";
 import {
   TAX_REVIEW_PROMO_PRICE_JPY,
   TAX_REVIEW_STANDARD_PRICE_JPY,
@@ -154,14 +155,14 @@ const TAX_PROFESSIONAL_REPLY_HEADER = [
 const TAX_PROFESSIONAL_REPLY_FOOTER = [
   "────────────",
   "この回答は、当法人の社員税理士又は所属税理士が確認しています。",
-  "同じご相談の補足・追加質問は、税理士の最新の回答から72時間以内に、このトークへ文章でお送りください。追加料金はかかりません。相談終了後は通常のAI回答に戻ります。",
+  "",
 ].join("\n");
 
 /**
  * 税理士相談への回答であることを明示する。
  * AI回答（※AIによる自動回答です）と視覚的にも文言的にも区別できるようにする。
  */
-export function markAsTaxProfessionalReply(reply: string): string {
+export function markAsTaxProfessionalReply(reply: string, answered = new Date().toISOString()): string {
   const trimmed = reply.trim();
   if (trimmed.startsWith(TAX_PROFESSIONAL_REPLY_HEADER)) return trimmed;
   return [
@@ -170,6 +171,7 @@ export function markAsTaxProfessionalReply(reply: string): string {
     trimmed,
     "",
     TAX_PROFESSIONAL_REPLY_FOOTER,
+    deadlineGuide(Date.parse(answered) + FOLLOWUP_MS),
   ].join("\n");
 }
 

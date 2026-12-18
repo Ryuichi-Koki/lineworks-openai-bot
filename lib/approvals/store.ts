@@ -1,4 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
+import { answeredAt, deadlineOf, FOLLOWUP_MS, LEGACY_WINDOW_MS } from "../tax/consultationDeadline.ts";
 import type { ReplyDraft } from "@/lib/openai/generateReplyDraft";
 
 export type ApprovalStatus =
@@ -44,6 +45,7 @@ export type ConsultationRecord = {
   staffContext: string;
   status: ConsultationStatus;
   lastAnsweredAt?: string;
+  followupUntil?: number;
   closedAt?: string;
   lastInboundId?: string;
   lineRetryKey: string;
@@ -760,7 +762,10 @@ export async function completeConsultationReply(
     !["sending", "sent"].includes(current.status)
   ) return null;
   if (current.status === "sent") return current;
-  const now = new Date().toISOString();
+  // Use exactly the same instant that was rendered in the LINE message.
+  const now = current.updatedAt;
+  const expires = Date.parse(now) + FOLLOWUP_MS;
+  const notice = noticeKey("end", id, now);
   const audit: AuditRecord = {
     approvalId: id,
     eventType: "reply_sent",
@@ -772,9 +777,10 @@ export async function completeConsultationReply(
   if (!getRedisConfig()) {
     const latest = consultationMemoryStore.get(id);
     if (!latest || latest.status !== "sending" || latest.lineRetryKey !== lineRetryKey) return null;
-    const updated: ConsultationRecord = { ...latest, status: "sent", updatedAt: now, lastAnsweredAt: now, replyProtocol: "versioned" };
+    const updated: ConsultationRecord = { ...latest, status: "sent", updatedAt: now, lastAnsweredAt: now, followupUntil: expires, replyProtocol: "versioned" };
     delete updated.replyBeforeDraft;
     consultationMemoryStore.set(id, updated);
+    memoryNotices.set(notice, expires);
     await appendConversationMessage(updated.lineUserId, message);
     await appendAuditRecord({ ...audit, reviewerUserId });
     return updated;
@@ -794,21 +800,79 @@ export async function completeConsultationReply(
     "redis.call('EXPIRE', KEYS[3], tonumber(ARGV[8]))",
     "item.status = 'sent'",
     "item.lastAnsweredAt = ARGV[3]",
+    "item.followupUntil = tonumber(ARGV[9])",
     "item.replyProtocol = 'versioned'",
     "item.replyBeforeDraft = nil",
     "item.updatedAt = ARGV[3]",
     "local encoded = cjson.encode(item)",
     "redis.call('SET', KEYS[1], encoded, 'KEEPTTL')",
     "if redis.call('TTL', KEYS[1]) < 345600 then redis.call('EXPIRE', KEYS[1], 345600) end",
+    "redis.call('ZADD', KEYS[4], ARGV[9], ARGV[10])",
     "return encoded",
   ].join("\n");
   const value = await redisCommand<string | null>([
-    "EVAL", script, "3", `${CONSULTATION_KEY_PREFIX}${id}`,
-    conversationKey(current.lineUserId), `${AUDIT_KEY_PREFIX}${id}`,
+    "EVAL", script, "4", `${CONSULTATION_KEY_PREFIX}${id}`,
+    conversationKey(current.lineUserId), `${AUDIT_KEY_PREFIX}${id}`, noticeQueue,
     lineRetryKey, reviewerUserId, now, JSON.stringify(message), JSON.stringify(audit),
     String(conversationMaxMessages()), String(conversationTtlSeconds()), String(AUDIT_TTL_SECONDS),
+    String(expires), notice,
   ]);
   return value ? (JSON.parse(value) as ConsultationRecord) : null;
+}
+
+// Members identify a reply, not just a case. The worker always rechecks
+// the most recent answer before pushing. Scores are due times or retry leases.
+const noticeQueue = "apexbrain:consultation-notices";
+const noticeResult = "apexbrain:consultation-notice-result:";
+const memoryNotices = new Map<string, number>();
+const noticeKey = (kind: "guide" | "end", id: string, answer: string) => [kind, id, answer].join("|");
+
+// Explicit, one-time migration for selected existing recipients only. No
+// answer, conversation, billing or customer deadline is changed by this.
+export async function scheduleExistingDeadline(record: ConsultationRecord) {
+  const answer = answeredAt(record);
+  const deadline = deadlineOf(record);
+  if (!answer || !deadline || deadline <= Date.now() || record.closedAt ||
+      record.status !== "sent" || record.followupUntil != null) throw new Error("Not an open legacy answer");
+  const guide = noticeKey("guide", record.id, answer);
+  const end = noticeKey("end", record.id, answer);
+  if (!getRedisConfig()) {
+    memoryNotices.set(guide, Date.now());
+    memoryNotices.set(end, deadline);
+    return;
+  }
+  await redisCommand(["EVAL", `
+    local rec = cjson.decode(redis.call('GET',KEYS[1]))
+    if rec.status ~= 'sent' or rec.closedAt or rec.followupUntil or rec.lineUserId ~= ARGV[1]
+      or (rec.lastAnsweredAt or rec.updatedAt) ~= ARGV[2] then return redis.error_reply('Stale answer') end
+    if redis.call('EXISTS',KEYS[3]) == 1 then return 0 end
+    return redis.call('ZADD',KEYS[2],'NX',ARGV[3],ARGV[4],ARGV[5],ARGV[6])`,
+    "3", CONSULTATION_KEY_PREFIX + record.id, noticeQueue, noticeResult + guide,
+    record.lineUserId, answer, String(Date.now()), guide, String(deadline), end]);
+}
+
+export async function claimNotices(now: number) {
+  const lease = now + 300_000;
+  if (!getRedisConfig()) {
+    const keys = [...memoryNotices].filter(([, due]) => due <= now).map(([key]) => key);
+    for (const key of keys) memoryNotices.set(key, lease);
+    return keys;
+  }
+  return redisCommand<string[]>(["EVAL", `
+    local due = redis.call('ZRANGEBYSCORE',KEYS[1],'-inf',ARGV[1],'LIMIT',0,30)
+    for _,key in ipairs(due) do redis.call('ZADD',KEYS[1],ARGV[2],key) end
+    return due`, "1", noticeQueue, String(now), String(lease)]);
+}
+
+export async function finishNotice(key: string, result: "sent" | "skipped") {
+  if (!getRedisConfig()) {
+    memoryNotices.delete(key);
+    return;
+  }
+  await redisCommand(["EVAL", `
+    redis.call('SET',KEYS[2],ARGV[2],'EX',ARGV[3])
+    return redis.call('ZREM',KEYS[1],ARGV[1])`, "2", noticeQueue, noticeResult + key,
+    key, result + "|" + new Date().toISOString(), String(DEFAULT_TTL_SECONDS)]);
 }
 
 // Compare against both the last answer and the latest customer message. An old
@@ -820,6 +884,8 @@ export async function closeConsultation(id: string, answerKey: string, inboundId
     if (!row || row.closedAt || row.status !== "sent" || row.lineRetryKey !== answerKey ||
         (row.lastInboundId ?? "") !== inboundId) return false;
     consultationMemoryStore.set(id, { ...row, closedAt: now });
+    const answered = answeredAt(row)!;
+    if (deadlineOf(row)! > Date.now()) memoryNotices.set(noticeKey("end", id, answered), Date.now());
     return true;
   }
   const script = `
@@ -830,8 +896,13 @@ export async function closeConsultation(id: string, answerKey: string, inboundId
        or (row.lastInboundId or '') ~= ARGV[2] then return 0 end
     row.closedAt = ARGV[3]
     redis.call('SET',KEYS[1],cjson.encode(row),'KEEPTTL')
+    local answered = row.lastAnsweredAt or row.updatedAt
+    if (row.followupUntil and row.followupUntil > tonumber(ARGV[5])) or (not row.followupUntil and answered > ARGV[4]) then
+      redis.call('ZADD',KEYS[2],ARGV[5],'end|' .. row.id .. '|' .. answered)
+    end
     return 1`;
-  return await redisCommand<number>(["EVAL", script, "1", CONSULTATION_KEY_PREFIX + id, answerKey, inboundId, now]) === 1;
+  return await redisCommand<number>(["EVAL", script, "2", CONSULTATION_KEY_PREFIX + id, noticeQueue,
+    answerKey, inboundId, now, new Date(Date.parse(now) - LEGACY_WINDOW_MS).toISOString(), String(Date.parse(now))]) === 1;
 }
 
 export type ConsultationInbound = {

@@ -207,7 +207,7 @@ export async function sendStaffConsultationSent(record: ConsultationRecord): Pro
     contentText: [
       "公式LINEへ回答を送信しました。",
       `受付ID: ${record.id}`,
-      "追加質問は最新の回答から72時間、ここに届きます。「相談終了」で通常のAI回答に戻ります。",
+      "追加質問は最新の回答から24時間、ここに届きます。「相談終了」で通常のAI回答に戻り、相談者に終了を通知します。",
     ].join("\n"),
     actions: consultationActions(record),
   });

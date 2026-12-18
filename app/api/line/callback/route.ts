@@ -22,7 +22,7 @@ import {
   legalConsentRequired,
 } from "@/lib/legal/config";
 import { verifyLineSignature } from "@/lib/line/verifySignature";
-import { activeConsultation, ACTIVE_GUIDE, routeToConsultation } from "@/lib/tax/consultationInbound";
+import { activeGuideFor, routeToConsultation } from "@/lib/tax/consultationInbound";
 import {
   fetchLineDisplayName,
   fetchLineMembership,
@@ -1142,7 +1142,7 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
 export async function POST(request: Request): Promise<NextResponse> {
   const rawBody = await request.text();
   if (!verifyLineSignature(rawBody, request.headers.get("x-line-signature"))) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store", "X-Consultation-Routing": "followup-72h" } });
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401, headers: { "Cache-Control": "no-store", "X-Consultation-Routing": "followup-24h" } });
   }
 
   let body: LineWebhookBody;
@@ -1268,14 +1268,13 @@ export async function POST(request: Request): Promise<NextResponse> {
         continue;
       }
       try {
+        const guide = (accepted.kind === "question_help" || accepted.kind === "review" ||
+          accepted.kind === "paid_membership" || accepted.kind === "pricing")
+          ? await activeGuideFor(accepted.event.userId) : null;
         if (accepted.kind === "attachment") {
           await routeToConsultation(accepted.event);
-        } else if (
-          (accepted.kind === "question_help" || accepted.kind === "review" ||
-           accepted.kind === "paid_membership" || accepted.kind === "pricing") &&
-          await activeConsultation(accepted.event.userId)
-        ) {
-          await pushLineMessage(accepted.event.userId, ACTIVE_GUIDE, randomUUID());
+        } else if (guide) {
+          await pushLineMessage(accepted.event.userId, guide, randomUUID());
         } else if (accepted.kind === "onboarding") {
           if (legalConsentRequired()) {
             await showLegalConsentPrompt(accepted.event.userId);

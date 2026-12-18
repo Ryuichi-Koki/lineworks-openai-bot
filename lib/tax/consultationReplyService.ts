@@ -149,7 +149,7 @@ export async function handleConsultationSend(event: ConsultationActionEvent): Pr
     // Preserve recovery for replies sent by the historical receipt/reply-key bug.
     // New replies never use this path: old confirmations cannot send their body.
     if (event.replyKey === undefined && current?.status === "sent" && !current.closedAt && current.replyText && current.replyProtocol !== "versioned") {
-      const sentReply = markAsTaxProfessionalReply(current.replyText);
+      const sentReply = markAsTaxProfessionalReply(current.replyText, current.lastAnsweredAt ?? current.updatedAt);
       await pushLineMessage(current.lineUserId, sentReply, deriveLineRetryKey(current.lineRetryKey, "tax-professional-reply"));
       await appendAuditRecord({ approvalId: current.id, eventType: "reply_sent", recordedAt: new Date().toISOString(), answer: sentReply, reviewerUserId: event.reviewerUserId });
       await sendStaffConsultationSent(current);
@@ -162,7 +162,7 @@ export async function handleConsultationSend(event: ConsultationActionEvent): Pr
   if (!completed) {
     const claimed = await transitionConsultation(event.consultationId, "awaiting_send", "sending", event.reviewerUserId, undefined, replyKey);
     if (!claimed?.replyText) return { status: "already_processed" };
-    const sentReply = markAsTaxProfessionalReply(claimed.replyText);
+    const sentReply = markAsTaxProfessionalReply(claimed.replyText, claimed.updatedAt);
     try {
       await pushLineMessage(claimed.lineUserId, sentReply, deriveLineRetryKey(replyKey, "tax-professional-reply"));
       completed = await completeConsultationReply(event.consultationId, event.reviewerUserId, replyKey, sentReply);
