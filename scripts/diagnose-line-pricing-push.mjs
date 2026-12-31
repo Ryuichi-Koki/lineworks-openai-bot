@@ -4,7 +4,7 @@ import postgres from "postgres";
 import { pushLineMessage } from "../lib/line/client.ts";
 import {
   isPricingInquiry,
-  TAX_AI_PRICING_MESSAGE,
+  taxAiPricingMessage,
 } from "../lib/tax/hybridService.ts";
 import { createSubscriptionCheckoutSession } from "../lib/stripe/billing.ts";
 
@@ -48,7 +48,7 @@ try {
   });
   await pushLineMessage(
     lineUserId,
-    TAX_AI_PRICING_MESSAGE,
+    taxAiPricingMessage(),
     randomUUID(),
     {
       includeMembershipJoinButton: true,
@@ -58,7 +58,7 @@ try {
   console.log(
     JSON.stringify({
       ok: true,
-      pricingTextLength: TAX_AI_PRICING_MESSAGE.length,
+      pricingTextLength: taxAiPricingMessage().length,
     }),
   );
 } catch (error) {
@@ -71,7 +71,7 @@ try {
         .replace(/sk_(?:test|live)_[A-Za-z0-9]+/gu, "[REDACTED]")
         .replace(/whsec_[A-Za-z0-9]+/gu, "[REDACTED]")
         .replace(/https:\/\/checkout\.stripe\.com\/[^\s"]+/gu, "[CHECKOUT_URL]"),
-      pricingTextLength: TAX_AI_PRICING_MESSAGE.length,
+      pricingTextLength: taxAiPricingMessage().length,
     }),
   );
   process.exitCode = 1;

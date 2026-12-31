@@ -82,7 +82,7 @@ import {
   markAsAiAutoReply,
   TAX_AI_CHECKOUT_INTRO_MESSAGE,
   TAX_AI_CHECKOUT_REUSED_MESSAGE,
-  TAX_AI_PRICING_MESSAGE,
+  taxAiPricingMessage,
   TAX_AI_QUESTION_GUIDE_MESSAGE,
 } from "@/lib/tax/hybridService";
 import { dispatchTaxProfessionalReview } from "@/lib/tax/consultationService";
@@ -510,11 +510,11 @@ async function showMembershipStatusSummary(userId: string): Promise<void> {
  */
 async function showPricingInfo(userId: string): Promise<void> {
   if (oneTimeConsultationBillingEnabled()) {
-    await pushLineMessage(userId, TAX_AI_PRICING_MESSAGE, randomUUID());
+    await pushLineMessage(userId, taxAiPricingMessage(), randomUUID());
     return;
   }
   const alreadyPaid = await hasActivePaidSubscription(userId);
-  await pushLineMessage(userId, TAX_AI_PRICING_MESSAGE, randomUUID(), {
+  await pushLineMessage(userId, taxAiPricingMessage(), randomUUID(), {
     includeMembershipApplyButton: !alreadyPaid,
   });
 }
@@ -963,7 +963,7 @@ async function processTextEvent(event: ReturnType<typeof getTextEvent>): Promise
       }),
       appendConversationMessage(event.userId, {
         role: "assistant",
-        text: TAX_AI_PRICING_MESSAGE,
+        text: taxAiPricingMessage(),
         createdAt: now,
       }),
     ]);
@@ -1407,7 +1407,7 @@ export async function POST(request: Request): Promise<NextResponse> {
             await registerMembershipUser(accepted.event.userId);
             await pushLineMessage(
               accepted.event.userId,
-              `${TAX_AI_PRICING_MESSAGE}\n\n税理士相談をご希望の場合は、リッチメニューの「税理士相談」から相談内容を入力してください。`,
+              `${taxAiPricingMessage()}\n\n税理士相談をご希望の場合は、リッチメニューの「税理士相談」から相談内容を入力してください。`,
               randomUUID(),
             );
           } else {
@@ -1471,7 +1471,7 @@ export async function POST(request: Request): Promise<NextResponse> {
             } else {
               await sendMembershipStatus(
                 accepted.event.userId,
-                `${TAX_AI_PRICING_MESSAGE}\n\n現在、決済受付は準備中です。準備が整い次第ご案内します。`,
+                `${taxAiPricingMessage()}\n\n現在、決済受付は準備中です。準備が整い次第ご案内します。`,
               );
             }
           }

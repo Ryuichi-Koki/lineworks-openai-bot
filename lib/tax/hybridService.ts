@@ -3,18 +3,25 @@ import { deadlineGuide, FOLLOWUP_MS } from "./consultationDeadline.ts";
 import {
   TAX_REVIEW_PROMO_PRICE_JPY,
   TAX_REVIEW_STANDARD_PRICE_JPY,
+  taxReviewPriceAt,
 } from "../stripe/consultationPricing.ts";
 
-export const TAX_AI_PRICING_MESSAGE = [
+export function taxAiPricingMessage(now = new Date()): string {
+  const promo = taxReviewPriceAt(now).code === "promo_2026";
+  return [
   "【料金】",
   "",
   "■ AIによる一般的な税務情報の回答",
   "　・基本無料：毎月100件まで",
   "",
   "■ 税理士へのLINE個別相談",
-  `　・テスト期間価格：1回${TAX_REVIEW_PROMO_PRICE_JPY.toLocaleString("ja-JP")}円（税込）`,
-  "　・適用期限：2026年12月31日まで",
-  `　・2027年1月1日以降：1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）`,
+  ...(promo ? [
+    `　・テスト期間価格：1回${TAX_REVIEW_PROMO_PRICE_JPY.toLocaleString("ja-JP")}円（税込）`,
+    "　・適用期限：2027年3月15日まで",
+    `　・2027年3月16日以降：1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）`,
+  ] : [
+    `　・1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）`,
+  ]),
   "",
   "相談内容を確認した後、1回分をStripe（クレジットカード）でお支払いいただきます。",
   "月額料金や自動更新はありません。",
@@ -23,6 +30,7 @@ export const TAX_AI_PRICING_MESSAGE = [
   "",
   "※このメッセージでは決済は発生しません。",
 ].join("\n");
+}
 
 export const TAX_AI_CHECKOUT_INTRO_MESSAGE = [
   "税理士へのLINE個別相談のお支払いに進みます。",
@@ -208,7 +216,7 @@ function sourceLines(draft: ReplyDraft, replyText: string): string[] {
   });
 }
 
-export function buildCustomerReply(draft: ReplyDraft): string {
+export function buildCustomerReply(draft: ReplyDraft, now = new Date()): string {
   const sections = [draft.draftReply.trim()];
   const sources = sourceLines(draft, draft.draftReply).slice(0, 3);
   if (sources.length > 0) {
@@ -221,7 +229,9 @@ export function buildCustomerReply(draft: ReplyDraft): string {
         "【税理士相談のご案内】",
         "このご相談は個別事情によって結論が変わるため、税理士への相談が必要とAIが判定しました。",
         "税理士への個別相談をおすすめします。ご希望の場合は、回答下のボタンを押してください。",
-        `税理士へのLINE個別相談：1回${TAX_REVIEW_PROMO_PRICE_JPY.toLocaleString("ja-JP")}円（税込、2026年12月31日まで）。2027年1月1日以降は1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）です。`,
+        taxReviewPriceAt(now).code === "promo_2026"
+          ? `税理士へのLINE個別相談：1回${TAX_REVIEW_PROMO_PRICE_JPY.toLocaleString("ja-JP")}円（税込、2027年3月15日まで）。2027年3月16日以降は1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）です。`
+          : `税理士へのLINE個別相談：1回${TAX_REVIEW_STANDARD_PRICE_JPY.toLocaleString("ja-JP")}円（税込）です。`,
       ].join("\n"),
     );
   }

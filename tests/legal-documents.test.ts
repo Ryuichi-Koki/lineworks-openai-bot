@@ -23,10 +23,10 @@ function allText(blocks: LegalBlock[]): string {
     .join("\n");
 }
 
-test("2026年7月30日改定版の正式名称と改定日を表示する", () => {
+test("料金関連の法定表示は2027年1月1日改定、プライバシーは変更しない", () => {
   assert.equal(termsDocument.title, "スグ税利用規約");
   assert.equal(termsDocument.enactedOn, "2026年7月24日");
-  assert.equal(termsDocument.revisedOn, "2026年7月30日");
+  assert.equal(termsDocument.revisedOn, "2027年1月1日");
   assert.equal(privacyDocument.revisedOn, "2026年7月30日");
   assert.equal(tokushoDocument.office, "Apex Brain税理士法人 沖縄事務所");
 });
@@ -35,7 +35,7 @@ test("利用規約に無料100件・都度課金・決済前確認・経過措�
   const text = allText(termsDocument.blocks);
   assert.match(text, /月100件まで無料/);
   assert.match(text, /1回3,300円（税込）/);
-  assert.match(text, /2026年12月31日まで.*1回1,100円（税込）/);
+  assert.match(text, /2027年3月15日まで.*1回1,100円（税込）/);
   assert.match(text, /月額料金又は自動更新はありません/);
   assert.match(text, /確認ボタンを押しただけでは料金は発生しません/);
   assert.match(text, /従前の利用条件を適用/);
@@ -64,7 +64,7 @@ test("特商法表記に無料100件・相談価格・都度契約・返金条�
   const text = allText(tokushoDocument.blocks);
   assert.match(text, /AI回答：無料（月100件まで）/);
   assert.match(text, /税理士へのLINE個別相談：1回3,300円（税込）/);
-  assert.match(text, /テスト期間価格：1回1,100円（税込、2026年12月31日まで/);
+  assert.match(text, /テスト期間価格：1回1,100円（税込、2027年3月15日まで/);
   assert.match(text, /月額料金及び自動更新はありません/);
   assert.match(text, /info@abtax.jp宛てのメール/);
   assert.match(text, /決済画面を閉じることで申込みを中止/);

@@ -37,7 +37,7 @@ export const termsDocument: LegalDocument = {
   title: "スグ税利用規約",
   office: "Apex Brain税理士法人 沖縄事務所",
   enactedOn: "2026年7月24日",
-  revisedOn: "2026年7月30日",
+  revisedOn: "2027年1月1日",
   introduction:
     "本利用規約は、Apex Brain税理士法人がLINE公式アカウント、ウェブサイトその他指定する方法を通じて提供する税務情報・税務相談サービスの利用条件を定めるものです。",
   blocks: [
@@ -132,7 +132,7 @@ export const termsDocument: LegalDocument = {
     { type: "heading", text: "第9条（利用料金及び追加料金）" },
     {
       type: "paragraph",
-      text: "個別税務相談の料金は1回3,300円（税込）とします。ただし、2026年12月31日までに決済を完了した相談には、テスト期間価格として1回1,100円（税込）を適用します。",
+      text: "個別税務相談の料金は1回3,300円（税込）とします。ただし、2027年3月15日までに発行された限定価格の決済画面の有効期限内に決済を完了した相談には、テスト期間価格として1回1,100円（税込）を適用します。2027年3月16日以降に新たに発行される決済画面には通常価格を適用します。",
     },
     {
       type: "paragraph",
@@ -232,7 +232,7 @@ export const termsDocument: LegalDocument = {
     },
     {
       type: "paragraph",
-      text: "附則1　本規約は、2026年7月24日から施行し、2026年7月30日に改定します。",
+      text: "附則1　本規約は、2026年7月24日から施行し、2026年7月30日に改定し、2027年1月1日に限定価格の適用期間を延長します。",
     },
     {
       type: "paragraph",
@@ -427,7 +427,7 @@ export const tokushoDocument: LegalDocument = {
   title: "特定商取引法に基づく表記",
   office: "Apex Brain税理士法人 沖縄事務所",
   enactedOn: "2026年7月24日",
-  revisedOn: "2026年7月30日",
+  revisedOn: "2027年1月1日",
   blocks: [
     {
       type: "table",
@@ -457,7 +457,7 @@ export const tokushoDocument: LegalDocument = {
         ],
         [
           "販売価格・役務の対価",
-          "AI回答：無料（月100件まで）\n税理士へのLINE個別相談：1回3,300円（税込）\nテスト期間価格：1回1,100円（税込、2026年12月31日までに決済完了した相談に適用）",
+          "AI回答：無料（月100件まで）\n税理士へのLINE個別相談：1回3,300円（税込）\nテスト期間価格：1回1,100円（税込、2027年3月15日までに発行された限定価格の決済画面の有効期限内に決済完了した相談に適用）",
         ],
         [
           "利用料金以外の費用",

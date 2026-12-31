@@ -14,7 +14,7 @@ import {
   markAsTaxProfessionalReply,
   shouldAutoReply,
   TAX_AI_CHECKOUT_INTRO_MESSAGE,
-  TAX_AI_PRICING_MESSAGE,
+  taxAiPricingMessage,
 } from "../lib/tax/hybridService.ts";
 
 function draft(overrides: Partial<ReplyDraft> = {}): ReplyDraft {
@@ -64,9 +64,9 @@ test("料金の質問には固定された料金表を返す", () => {
   assert.equal(isPricingInquiry("AI使い放題はいくらですか？"), true);
   assert.equal(isPricingInquiry("料金を教えて"), true);
   assert.equal(isPricingInquiry("この取引の税金はいくらですか？"), false);
-  assert.match(TAX_AI_PRICING_MESSAGE, /基本無料：毎月100件まで/);
-  assert.match(TAX_AI_PRICING_MESSAGE, /テスト期間価格：1回1,100円（税込）/);
-  assert.match(TAX_AI_PRICING_MESSAGE, /2027年1月1日以降：1回3,300円（税込）/);
+  assert.match(taxAiPricingMessage(new Date("2027-01-01T00:00:00Z")), /基本無料：毎月100件まで/);
+  assert.match(taxAiPricingMessage(new Date("2027-01-01T00:00:00Z")), /テスト期間価格：1回1,100円（税込）/);
+  assert.match(taxAiPricingMessage(new Date("2027-01-01T00:00:00Z")), /2027年3月16日以降：1回3,300円（税込）/);
 });
 
 test("税理士相談への回答は回答主体を明示し、AI回答と区別できる", () => {
@@ -104,8 +104,8 @@ test("AI回答と税理士回答の目印が互いに衝突しない", () => {
 });
 
 test("料金案内は決済が発生しないことを明示する", () => {
-  assert.match(TAX_AI_PRICING_MESSAGE, /※このメッセージでは決済は発生しません。/);
-  assert.match(TAX_AI_PRICING_MESSAGE, /月額料金や自動更新はありません/);
+  assert.match(taxAiPricingMessage(new Date("2027-01-01T00:00:00Z")), /※このメッセージでは決済は発生しません。/);
+  assert.match(taxAiPricingMessage(new Date("2027-01-01T00:00:00Z")), /月額料金や自動更新はありません/);
 });
 
 test("決済前の案内は金額・自動更新・完了通知・二重申込防止を伝える", () => {
@@ -251,10 +251,22 @@ test("回答本文に公式根拠を補い、個別判断には有料確認の�
       answerLevel: "C",
       requiresTaxProfessionalReview: true,
     }),
+    new Date("2027-01-01T00:00:00Z"),
   );
   assert.match(review, /【税理士相談のご案内】/);
   assert.match(review, /回答下のボタン/);
   assert.doesNotMatch(review, /税理士確認を依頼/);
   assert.match(review, /1回1,100円/);
-  assert.match(review, /2027年1月1日以降は1回3,300円/);
+  assert.match(review, /2027年3月16日以降は1回3,300円/);
+});
+
+test("限定価格終了直後のLINE案内と個別相談導線は通常価格に切り替わる", () => {
+  const now = new Date("2027-03-16T00:00:00+09:00");
+  for (const message of [
+    taxAiPricingMessage(now),
+    buildCustomerReply(draft({ answerLevel: "C", requiresTaxProfessionalReview: true }), now),
+  ]) {
+    assert.match(message, /3,300円/);
+    assert.doesNotMatch(message, /1,100円/);
+  }
 });
